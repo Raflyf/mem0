@@ -1,0 +1,86 @@
+name: Build Windows MSI
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release:
+        description: "Create a GitHub release for this build"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  windows-msi:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Resolve version
+        id: ver
+        run: |
+          $ref = "${{ github.ref }}"
+          if ($ref -like 'refs/tags/v*') {
+            $version = $ref.Substring('refs/tags/v'.Length)
+          } else {
+            $cargo = Get-Content desktop/Cargo.toml -Raw
+            $m = [regex]::Match($cargo, '(?m)^version\s*=\s*"([^"]+)"')
+            $version = $m.Groups[1].Value
+          }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "Building version $version"
+
+      - name: Build release binary
+        run: cargo build --release --locked --manifest-path desktop/Cargo.toml
+
+      - name: Install WiX toolset
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          "$env:USERPROFILE\.dotnet\tools" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build MSI
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $version = "${{ steps.ver.outputs.version }}"
+          $bin = (Resolve-Path "desktop/target/release/mem0-monitor.exe").Path
+          $icon = (Resolve-Path "packaging/assets/mem0.ico").Path
+          $license = (Resolve-Path "packaging/wix/License.rtf").Path
+          wix extension add -g WixToolset.UI.wixext/5.0.2
+          wix build packaging/wix/Mem0Monitor.wxs `
+            -arch x64 `
+            -ext WixToolset.UI.wixext `
+            -d "Version=$version" `
+            -d "BinaryPath=$bin" `
+            -d "IconPath=$icon" `
+            -d "LicenseRtf=$license" `
+            -o dist/Mem0Setup.msi
+          Get-Item dist/Mem0Setup.msi | Select-Object Name, Length
+
+      - name: Package portable zip
+        run: |
+          $version = "${{ steps.ver.outputs.version }}"
+          Compress-Archive -Path desktop/target/release/mem0-monitor.exe `
+            -DestinationPath "dist/Mem0Monitor-portable-$version-win64.zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mem0-monitor-windows
+          path: dist/*
+
+      - name: Publish GitHub release
+        if: startsWith(github.ref, 'refs/tags/v') || inputs.release == true
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/Mem0Setup.msi
+            dist/Mem0Monitor-portable-*.zip

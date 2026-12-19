@@ -1,0 +1,277 @@
+use crate::config::Config;
+use crate::model::*;
+use chrono::Local;
+use serde::de::DeserializeOwned;
+use std::time::{Duration, Instant};
+
+const MAX_MEMORY_PAGES: u32 = 10;
+const MEMORY_PAGE_SIZE: u32 = 100;
+const MAX_ENTITY_PAGES: u32 = 5;
+const REQUEST_LIMIT: u32 = 200;
+
+#[derive(Debug, Clone)]
+pub struct ApiError {
+    pub status: u16,
+    pub message: String,
+}
+
+struct Client {
+    base: String,
+    key: String,
+    agent: ureq::Agent,
+}
+
+impl Client {
+    fn new(base: &str, key: &str) -> Self {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(4))
+            .timeout(Duration::from_secs(15))
+            .build();
+        Self {
+            base: base.trim_end_matches('/').to_string(),
+            key: key.trim().to_string(),
+            agent,
+        }
+    }
+
+    fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, ApiError> {
+        let url = format!("{}{}", self.base, path);
+        let mut req = self.agent.get(&url).set("Accept", "application/json");
+        if !self.key.is_empty() {
+            req = req.set("Authorization", &format!("Bearer {}", self.key));
+        }
+        let resp = req.call().map_err(|err| match err {
+            ureq::Error::Status(code, response) => {
+                let body = response.into_string().unwrap_or_default();
+                ApiError {
+                    status: code,
+                    message: extract_detail(&body),
+                }
+            }
+            ureq::Error::Transport(transport) => ApiError {
+                status: 0,
+                message: transport.to_string(),
+            },
+        })?;
+        let body = resp.into_string().map_err(|err| ApiError {
+            status: 0,
+            message: format!("Failed reading {path}: {err}"),
+        })?;
+        serde_json::from_str::<T>(&body).map_err(|err| ApiError {
+            status: 0,
+            message: format!("Invalid JSON from {path}: {err}"),
+        })
+    }
+}
+
+fn extract_detail(body: &str) -> String {
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(body) {
+        if let Some(detail) = value.get("detail") {
+            if let Some(text) = detail.as_str() {
+                return text.chars().take(180).collect();
+            }
+            return detail.to_string().chars().take(180).collect();
+        }
+    }
+    let clean = body.trim();
+    if clean.is_empty() {
+        "request failed".to_string()
+    } else {
+        clean.chars().take(180).collect()
+    }
+}
+
+fn valid_url(url: &str) -> bool {
+    url.starts_with("http://") || url.starts_with("https://")
+}
+
+fn fetch_vps(cfg: &Config) -> (Option<VpsMachine>, Option<String>) {
+    let key = cfg.instabox_api_key.trim();
+    let machine_id = cfg.instabox_machine_id.trim();
+    if key.is_empty() || machine_id.is_empty() {
+        return (None, None);
+    }
+    let base = {
+        let raw = cfg.instabox_api_base.trim().trim_end_matches('/');
+        if raw.is_empty() {
+            "https://api.instabox.sh"
+        } else {
+            raw
+        }
+    };
+    if !valid_url(base) {
+        return (None, Some("InstaBox API base must start with http:// or https://".to_string()));
+    }
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(4))
+        .timeout(Duration::from_secs(10))
+        .build();
+    let url = format!("{base}/v1/machines/{machine_id}");
+    let resp = agent
+        .get(&url)
+        .set("Accept", "application/json")
+        .set("X-API-Key", key)
+        .call();
+    match resp {
+        Ok(response) => match response
+            .into_string()
+            .map_err(|err| err.to_string())
+            .and_then(|body| serde_json::from_str::<serde_json::Value>(&body).map_err(|err| err.to_string()))
+        {
+            Ok(value) => {
+                let node = value
+                    .get("machine")
+                    .cloned()
+                    .or_else(|| value.get("data").cloned())
+                    .unwrap_or(value);
+                match serde_json::from_value::<VpsMachine>(node) {
+                    Ok(machine) => (Some(machine), None),
+                    Err(err) => (None, Some(format!("InstaBox response parse error: {err}"))),
+                }
+            }
+            Err(err) => (None, Some(format!("InstaBox invalid JSON: {err}"))),
+        },
+        Err(ureq::Error::Status(code, response)) => {
+            let body = response.into_string().unwrap_or_default();
+            (
+                None,
+                Some(format!(
+                    "InstaBox HTTP {code}: {}",
+                    extract_detail(&body).chars().take(140).collect::<String>()
+                )),
+            )
+        }
+        Err(ureq::Error::Transport(transport)) => {
+            (None, Some(format!("InstaBox unreachable: {transport}")))
+        }
+    }
+}
+
+fn fetch_entities(client: &Client, errors: &mut Vec<String>) -> Vec<Entity> {
+    let mut all = Vec::new();
+    for page in 1..=MAX_ENTITY_PAGES {
+        let path = format!("/v1/entities/?page={page}&page_size=100");
+        match client.get_json::<EntityPage>(&path) {
+            Ok(p) => {
+                let count = p.results.len();
+                all.extend(p.results);
+                if p.next.is_none() || count == 0 {
+                    break;
+                }
+            }
+            Err(err) => {
+                errors.push(format!("Entities: {}", err.message));
+                break;
+            }
+        }
+    }
+    all
+}
+
+fn fetch_memories(client: &Client, errors: &mut Vec<String>) -> (Vec<Memory>, Option<u64>) {
+    let mut all = Vec::new();
+    let mut total = None;
+    for page in 1..=MAX_MEMORY_PAGES {
+        let path = format!("/v1/memories/?page={page}&page_size={MEMORY_PAGE_SIZE}");
+        match client.get_json::<MemoryPage>(&path) {
+            Ok(p) => {
+                if let Some(t) = p.total {
+                    total = Some(t);
+                }
+                let count = p.results.len();
+                all.extend(p.results);
+                if p.next.is_none() || count == 0 {
+                    break;
+                }
+            }
+            Err(err) => {
+                errors.push(format!("Memories: {}", err.message));
+                break;
+            }
+        }
+    }
+    (all, total)
+}
+
+/// Pulls one complete monitoring snapshot. Independent failures are recorded
+/// in `errors` instead of aborting the whole refresh, so a down InstaBox API
+/// never blanks out gateway data and vice versa.
+pub fn fetch_snapshot(cfg: &Config) -> Snapshot {
+    let started = Instant::now();
+    let mut snap = Snapshot::default();
+    let mut errors: Vec<String> = Vec::new();
+    let (vps, vps_error) = fetch_vps(cfg);
+    snap.vps = vps;
+    snap.vps_error = vps_error;
+
+    let base = cfg.trimmed_gateway();
+    if base.is_empty() || !valid_url(&base) {
+        snap.conn = Some(Conn::Offline);
+        errors.push("Gateway URL is not configured (Settings tab).".to_string());
+        snap.errors = errors;
+        snap.fetched_at = Some(Local::now());
+        snap.latency_ms = started.elapsed().as_millis();
+        return snap;
+    }
+
+    let client = Client::new(&base, &cfg.api_key);
+    let health = match client.get_json::<Health>("/health") {
+        Ok(h) => Some(h),
+        Err(err) => {
+            if err.status == 0 {
+                snap.conn = Some(Conn::Offline);
+                errors.push(format!("Gateway unreachable: {}", err.message));
+                snap.errors = errors;
+                snap.fetched_at = Some(Local::now());
+                snap.latency_ms = started.elapsed().as_millis();
+                return snap;
+            }
+            errors.push(format!("Health: {}", err.message));
+            None
+        }
+    };
+    snap.health = health;
+
+    let stats = match client.get_json::<Stats>("/v1/stats/") {
+        Ok(s) => {
+            snap.conn = Some(Conn::Online);
+            Some(s)
+        }
+        Err(err) if err.status == 401 || err.status == 403 => {
+            snap.conn = Some(Conn::AuthError);
+            errors.push(format!(
+                "Authentication failed (HTTP {}). Check the API key in Settings.",
+                err.status
+            ));
+            None
+        }
+        Err(err) => {
+            snap.conn = Some(Conn::Online);
+            errors.push(format!("Stats: {}", err.message));
+            None
+        }
+    };
+    snap.stats = stats;
+
+    if snap.conn == Some(Conn::Online) {
+        let (memories, total) = fetch_memories(&client, &mut errors);
+        snap.memories = memories;
+        if let Some(t) = total {
+            snap.memories_total = t;
+        } else if let Some(s) = &snap.stats {
+            snap.memories_total = s.total;
+        }
+
+        match client.get_json::<RequestPage>(&format!("/v1/requests/?limit={REQUEST_LIMIT}")) {
+            Ok(p) => snap.requests = p.results,
+            Err(err) => errors.push(format!("Requests: {}", err.message)),
+        }
+
+        snap.entities = fetch_entities(&client, &mut errors);
+    }
+
+    snap.errors = errors;
+    snap.fetched_at = Some(Local::now());
+    snap.latency_ms = started.elapsed().as_millis();
+    snap
+}

@@ -1,0 +1,16 @@
+# Build output
+dist/
+desktop/target/
+target/
+
+# Local secrets and environment
+.env
+*.env
+!*.env.example
+admin-credentials.txt
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

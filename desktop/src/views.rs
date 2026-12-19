@@ -1,0 +1,265 @@
+use crate::app::App;
+use crate::theme::*;
+use eframe::egui::{
+    self, Align, Color32, CornerRadius, Frame, Layout, Margin, Pos2, Rect, Response, ScrollArea,
+    Sense, Stroke, TextEdit, Ui, Vec2,
+};
+
+pub mod entities;
+pub mod memories;
+pub mod overview;
+pub mod requests;
+pub mod settings;
+
+pub use entities::{entities, entity_drawer};
+pub use memories::{memories, memory_drawer};
+pub use overview::overview;
+pub use requests::requests;
+pub use settings::settings;
+
+pub fn card() -> Frame {
+    Frame::new()
+        .fill(SURFACE)
+        .stroke(Stroke::new(1.0, RULE_SOFT))
+        .corner_radius(CornerRadius::same(7))
+        .inner_margin(Margin::same(14))
+}
+
+pub fn inset() -> Frame {
+    Frame::new()
+        .fill(INK)
+        .stroke(Stroke::new(1.0, RULE_SOFT))
+        .corner_radius(CornerRadius::same(5))
+        .inner_margin(Margin::same(10))
+}
+
+/// Standard scrollable page body with consistent gutters.
+pub fn page(ui: &mut Ui, id: &str, add: impl FnOnce(&mut Ui)) {
+    ScrollArea::vertical()
+        .id_salt(id)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+            Frame::new()
+                .inner_margin(Margin {
+                    left: 18,
+                    right: 18,
+                    top: 12,
+                    bottom: 22,
+                })
+                .show(ui, |ui| {
+                    add(ui);
+                });
+        });
+}
+
+/// Page masthead: eyebrow, large title, right-side metadata.
+pub fn masthead(ui: &mut Ui, eyebrow: &str, title: &str, right: &str) {
+    let w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 46.0), Sense::hover());
+    let p = ui.painter_at(rect);
+    p.text(
+        Pos2::new(rect.left() + 2.0, rect.top() + 2.0),
+        egui::Align2::LEFT_TOP,
+        eyebrow.to_uppercase(),
+        mono_id(8.2),
+        LIME_DIM,
+    );
+    p.text(
+        Pos2::new(rect.left() + 2.0, rect.top() + 14.0),
+        egui::Align2::LEFT_TOP,
+        title,
+        disp(24.0, TEXT),
+        TEXT,
+    );
+    if !right.is_empty() {
+        p.text(
+            Pos2::new(rect.right() - 2.0, rect.center().y + 5.0),
+            egui::Align2::RIGHT_CENTER,
+            right.to_uppercase(),
+            mono_id(8.4),
+            FAINT,
+        );
+    }
+}
+
+/// Section label row inside a card: index tag + title + optional right meta.
+pub fn section_head(ui: &mut Ui, tag: &str, title: &str, right: &str) -> Rect {
+    let w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 24.0), Sense::hover());
+    let p = ui.painter_at(rect);
+    let tag_rect = paint_pill(
+        &p,
+        Pos2::new(rect.left(), rect.top() + 4.0),
+        tag,
+        LIME_DIM,
+        false,
+    );
+    p.text(
+        Pos2::new(tag_rect.right() + 8.0, rect.center().y - 0.5),
+        egui::Align2::LEFT_CENTER,
+        title,
+        disp(13.2, TEXT),
+        TEXT,
+    );
+    if !right.is_empty() {
+        p.text(
+            Pos2::new(rect.right(), rect.center().y - 0.5),
+            egui::Align2::RIGHT_CENTER,
+            right.to_uppercase(),
+            mono_id(8.0),
+            FAINT,
+        );
+    }
+    rect
+}
+
+/// Small inline status pill drawn into a horizontal layout.
+pub fn chip(ui: &mut Ui, text: &str, color: Color32, filled: bool) {
+    let txt_color = if filled { INK } else { color };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_uppercase(), mono_id(8.4), txt_color);
+    let size = galley.size() + Vec2::new(14.0, 6.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let p = ui.painter_at(rect);
+    if filled {
+        p.rect_filled(rect, CornerRadius::same(3), color);
+        p.galley(rect.center() - galley.size() / 2.0, galley, INK);
+    } else {
+        p.rect_filled(rect, CornerRadius::same(3), tint(color, 16));
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(3),
+            Stroke::new(1.0, tint(color, 85)),
+            egui::StrokeKind::Inside,
+        );
+        p.galley(rect.center() - galley.size() / 2.0, galley, color);
+    }
+}
+
+/// Filter input with a leading tag. Returns the TextEdit response.
+pub fn filter_input(
+    ui: &mut Ui,
+    tag: &str,
+    hint: &str,
+    text: &mut String,
+    width: f32,
+) -> Response {
+    let resp = ui
+        .allocate_ui_with_layout(
+            Vec2::new(width, 28.0),
+            Layout::left_to_right(Align::Center),
+            |ui| {
+                Frame::new()
+                    .fill(INK)
+                    .stroke(Stroke::new(1.0, RULE))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(Margin::symmetric(9, 5))
+                    .show(ui, |ui| {
+                        ui.set_width(width - 20.0);
+                        ui.label(mono(tag.to_uppercase(), 7.8, FAINT));
+                        ui.add_space(3.0);
+                        ui.add(
+                            TextEdit::singleline(text)
+                                .hint_text(
+                                    egui::RichText::new(hint)
+                                        .font(mono_id(10.0))
+                                        .color(FAINT),
+                                )
+                                .font(mono_id(10.2))
+                                .text_color(TEXT)
+                                .frame(Frame::NONE)
+                                .desired_width(width - 72.0),
+                        )
+                    })
+                    .inner
+            },
+        )
+        .inner;
+    resp
+}
+
+/// Flat ghost button.
+pub fn ghost_button(ui: &mut Ui, label: &str, active: bool) -> Response {
+    let galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        mono_id(9.2),
+        if active { INK } else { DIM },
+    );
+    let size = Vec2::new(galley.size().x + 20.0, 28.0);
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let p = ui.painter_at(rect);
+    if active {
+        p.rect_filled(rect, CornerRadius::same(4), LIME);
+        p.galley(rect.center() - galley.size() / 2.0, galley, INK);
+    } else {
+        let bg = if resp.hovered() { CARD_HI } else { CARD };
+        p.rect_filled(rect, CornerRadius::same(4), bg);
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(4),
+            Stroke::new(1.0, if resp.hovered() { LIME_DIM } else { RULE }),
+            egui::StrokeKind::Inside,
+        );
+        p.galley(
+            rect.center() - galley.size() / 2.0,
+            galley,
+            if resp.hovered() { TEXT } else { DIM },
+        );
+    }
+    resp
+}
+
+/// Horizontal segmented control. Returns the newly selected index if changed.
+pub fn segmented(ui: &mut Ui, options: &[&str], current: usize) -> Option<usize> {
+    let mut clicked = None;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (i, opt) in options.iter().enumerate() {
+            if ghost_button(ui, opt, i == current).clicked() {
+                clicked = Some(i);
+            }
+        }
+    });
+    clicked
+}
+
+/// End cap of a card: thin hairline.
+pub fn hairline(ui: &mut Ui) {
+    let w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 1.0), Sense::hover());
+    ui.painter_at(rect)
+        .hline(rect.x_range(), rect.center().y, Stroke::new(1.0, RULE_SOFT));
+}
+
+pub fn divider_label(ui: &mut Ui, text: &str) {
+    ui.add_space(2.0);
+    ui.label(mono(text.to_uppercase(), 7.8, FAINT));
+}
+
+pub fn kv_row(ui: &mut Ui, key: &str, value: &str) {
+    let w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::hover());
+    let p = ui.painter_at(rect);
+    p.text(
+        Pos2::new(rect.left(), rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        key.to_uppercase(),
+        mono_id(8.0),
+        FAINT,
+    );
+    p.text(
+        Pos2::new(rect.right(), rect.center().y),
+        egui::Align2::RIGHT_CENTER,
+        value,
+        mono_id(9.6),
+        TEXT,
+    );
+}
+
+pub fn ensure_visible_selected(ui: &mut Ui, selected: bool) {
+    if selected {
+        ui.scroll_to_cursor(Some(Align::Center));
+    }
+}

@@ -1,0 +1,24 @@
+[Unit]
+Description=Mem0 compatibility gateway (FastAPI in front of the official Mem0 server)
+After=network.target docker.service
+Wants=docker.service
+
+[Service]
+Type=simple
+User=mem0
+WorkingDirectory=/opt/mem0
+
+# Gateway + fallback proxy environment (not secrets from the official stack).
+EnvironmentFile=/opt/mem0/gateway.env
+# See gateway/.env.example. The gateway listens on 0.0.0.0:8000 so a reverse
+# proxy or InstaBox public port can expose it; keep port 8888 private.
+ExecStart=/opt/mem0/venv/bin/uvicorn server:app --host 0.0.0.0 --port 8000 --proxy-headers
+
+Restart=always
+RestartSec=3
+
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
