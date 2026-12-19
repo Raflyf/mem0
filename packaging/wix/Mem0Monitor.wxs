@@ -14,7 +14,6 @@
 
     <Icon Id="AppIcon.ico" SourceFile="$(var.IconPath)" />
     <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
-    <Property Id="ARPNOMODIFY" Value="1" />
     <Property Id="ARPHELPLINK" Value="https://github.com/Raflyf/mem0" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/Raflyf/mem0" />
 
