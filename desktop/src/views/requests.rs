@@ -353,9 +353,11 @@ pub fn request_drawer(app: &mut App, ui: &mut Ui) {
                     ui.horizontal(|ui| {
                         if ghost_button(ui, "COPY PATH", false).clicked() {
                             ui.ctx().copy_text(r.path.clone());
+                            app.toast_info("Copied to clipboard", "Request path copied.");
                         }
                         if ghost_button(ui, "COPY ID", false).clicked() {
                             ui.ctx().copy_text(r.id.clone());
+                            app.toast_info("Copied to clipboard", "Request ID copied.");
                         }
                     });
                 });

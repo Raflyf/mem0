@@ -326,9 +326,11 @@ pub fn entity_drawer(app: &mut App, ui: &mut Ui) {
                     ui.horizontal(|ui| {
                         if ghost_button(ui, "COPY ID", false).clicked() {
                             ui.ctx().copy_text(e.id.clone());
+                            app.toast_info("Copied to clipboard", "Entity ID copied.");
                         }
                         if ghost_button(ui, "COPY NAME", false).clicked() {
                             ui.ctx().copy_text(label.clone());
+                            app.toast_info("Copied to clipboard", "Entity name copied.");
                         }
                     });
                 });

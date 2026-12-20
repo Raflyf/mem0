@@ -1,36 +1,118 @@
-# Mem0 Self-Hosted + Desktop Monitor
+<p align="center">
+  <img src="packaging/assets/mem0.png" alt="Mem0 Monitor" width="92" height="92">
+</p>
 
-Self-hosted [Mem0](https://github.com/mem0ai/mem0) stack with an OpenAI-compatible compatibility gateway, a native Windows desktop monitor, and release automation that produces `Mem0Setup.msi` + a portable zip.
+<h1 align="center">Mem0 Monitor - Self-Hosted Memory Stack for Windows</h1>
 
-The repository is built around upstream Mem0 OSS **v2.2.1** (`mem0ai/mem0`, pinned commit `94c3fe9`) with two focused additions on top:
+<p align="center">
+  <strong>Self-hosted <a href="https://github.com/mem0ai/mem0">Mem0</a> deployment with a FastAPI compatibility gateway and a native Rust/egui Windows monitor for memories, requests, entities and VPS telemetry.</strong>
+</p>
 
-- **FastAPI compatibility gateway** (`gateway/server.py`) in front of the official API server. It keeps the official dashboard/API containers and adds request logging, paginated memory/request views, configurable LLM/embedding fallback, and caching for `GET /configure`.
-- **Mem0 Monitor** (`desktop/`) — a lightweight native Rust/egui dashboard for a Mem0 VPS. No browser or Electron runtime required.
+<p align="center">
+  <a href="https://github.com/Raflyf/mem0/releases/latest"><img src="https://img.shields.io/github/v/release/Raflyf/mem0?style=flat&label=release&color=84CC16" alt="Latest release"></a>
+  <img src="https://img.shields.io/badge/Windows-x64%20%7C%20MSI%20%2B%20portable-0078D4?style=flat" alt="Windows x64">
+  <img src="https://img.shields.io/badge/Rust-eframe%200.38-000000?style=flat&logo=rust" alt="Rust and eframe">
+  <img src="https://img.shields.io/badge/Mem0-upstream%20v2.2.1-111315?style=flat" alt="Upstream Mem0 v2.2.1">
+  <img src="https://img.shields.io/badge/Installer-WiX%205.0.2-4B5563?style=flat" alt="WiX 5.0.2">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-454C56?style=flat" alt="MIT License"></a>
+</p>
 
-## Repository layout
+<p align="center">
+  <a href="#overview">Overview</a> ·
+  <a href="#highlights">Highlights</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#1-deploy-the-vps-stack">VPS Stack</a> ·
+  <a href="#gateway-api-surface">Gateway API</a> ·
+  <a href="#2-mem0-monitor-windows-desktop">Desktop Monitor</a> ·
+  <a href="#build-from-source">Build</a> ·
+  <a href="#security">Security</a> ·
+  <a href="#troubleshooting">Troubleshooting</a> ·
+  <a href="#credits--license">Credits</a>
+</p>
+
+---
+
+> **Derived from upstream Mem0.** This repository is cloned and extended from [`mem0ai/mem0`](https://github.com/mem0ai/mem0), pinned to **Mem0 OSS v2.2.1** (commit `94c3fe9`). All credit for the core memory engine, API server and dashboard belongs to the Mem0 maintainers. This project adds the VPS deployment, compatibility gateway, native Windows monitor, branded MSI installer and release automation on top. See [Credits & License](#credits--license).
+
+## Overview
+
+**Mem0 Monitor** turns the upstream Mem0 self-hosted stack into a complete Windows-friendly product. It keeps the official Mem0 API and dashboard containers, puts a light FastAPI compatibility gateway in front, and ships a native desktop console that talks to your own gateway over HTTPS with a Bearer key.
+
+There is no Electron, browser runtime or cloud dependency on the desktop side: `mem0-monitor.exe` is a single Rust binary built with `eframe`/`egui`.
+
+| Area | What you get |
+|---|---|
+| **Desktop monitor** | Native Rust/egui console: Overview, Memories, Requests, Entities and Settings views with inspector drawers, filters, copy actions and keyboard navigation |
+| **Windows polish** | Branded multi-resolution icon and version metadata embedded in the EXE (Task Manager, Explorer, Start Menu), clipboard paste in every field, inline validation and typed toast notifications |
+| **Installer** | Branded WiX v5 `Mem0Setup.msi` with custom carbon/lime welcome, progress, finish, maintenance and remove-confirmation dialogs; portable ZIP also published |
+| **Gateway** | FastAPI compatibility layer in front of the official Mem0 API: Bearer auth, `/health`, stats, paginated memories/entities/requests, search aliases, request history and `/configure` caching |
+| **Self-hosted stack** | Docker Compose deployment for Debian/Ubuntu VPS: official Mem0 API + dashboard, pgvector Postgres, multi-key LLM/embedding fallback proxy and systemd gateway unit |
+| **Release pipeline** | GitHub Actions builds the release binary, MSI and portable ZIP on Windows and publishes them to GitHub Releases |
+
+## Highlights
+
+### Mem0 Monitor (desktop)
+
+- **Five focused views**
+  - **Overview `1`** - live connection/latency, 14-day write activity chart with per-day hover counts, latest captures, gateway signal panel, InstaBox VPS telemetry and ingest mix by agent.
+  - **Memories `2`** - searchable ledger with user/agent/app filters and sort modes; click a record to open the inspector with metadata JSON and copy actions.
+  - **Requests `3`** - request trace with method/status filters, log-scale latency bars, and a click-through inspector with timestamp, auth type, latency rank and path/id copy actions.
+  - **Entities `4`** - facet distribution plus sortable entity index; select an entity to see memory share and linked records.
+  - **Settings `5`** - validated settings form for gateway URL, API key, optional InstaBox VPS telemetry and refresh behaviour.
+- **First-run flow** - with no saved gateway URL, the app opens on Settings and focuses the Gateway URL field. Saving validates URL scheme and required fields inline before reconnecting.
+- **Clipboard and keyboard** - `Ctrl+V` pastes into any text field (via the native `arboard` clipboard backend), `Enter` saves from a field, `1`-`5` switch views, `/` focuses memory search, `R` refreshes and `Esc` closes the inspector.
+- **Clean feedback** - typed toast notifications (success / info / warning / error) with slide-and-fade motion and optional actions such as **OPEN SETTINGS** or **RETRY**; copy buttons confirm with a toast; gateway errors map to actionable banners instead of silent failures.
+- **Window and identity** - carbon/lime theme with the three-eye Mem0 mark; multi-resolution `.ico` and Windows version resource compiled into the binary by `desktop/build.rs`.
+
+### Branded installer and releases
+
+- Custom WiX v5 UI using generated brand bitmaps in `packaging/wix/assets/`: dark brand panel, license step (MIT), progress, finish, maintenance (Repair / Uninstall) and a separate remove confirmation dialog.
+- Per-user install to `%LOCALAPPDATA%\Programs\Mem0 Monitor`, Start Menu shortcut, Add/Remove Programs metadata, MajorUpgrade support; uninstall removes the app and shortcut while keeping user settings in `%APPDATA%\Mem0Monitor`.
+- Release workflow at `.github/workflows/release.yml` publishes `Mem0Setup.msi` and `Mem0Monitor-portable-<version>-win64.zip`.
+
+## Architecture
+
+```text
+Windows 10/11 x64
++-------------------------------+
+|  Mem0 Monitor (Rust / egui)   | ----- HTTPS + Bearer token -----+
++-------------------------------+                                 |
+                                                                  v
+Linux VPS
+  reverse proxy (TLS) --> Mem0 Gateway (FastAPI, :8000)
+                               |-- official Mem0 API (Docker, 127.0.0.1:8888)
+                               |-- dashboard UI (Docker, :3000)
+                               |-- Postgres + pgvector (Docker, 127.0.0.1:8432)
+                               |-- request history DB (SQLite, shared volume)
+                               '-- llm_proxy (:8010, internal) --> LLM / embedding providers
+```
+
+### Repository layout
 
 ```text
 .
-├── deploy/                  Docker Compose stack, Dockerfile, systemd unit, env template
-├── desktop/                 Native Rust/egui monitor (Windows x64 primary target)
-│   └── src/                 api, config, model, theme, views, widgets, app
-├── gateway/                 Compatibility gateway (server.py), LLM proxy, env template
+├── deploy/                     Docker Compose stack, Dockerfile, systemd unit, env template
+├── desktop/                    Native Rust/egui monitor (Windows x64 primary target)
+│   ├── build.rs                Embeds the branded .ico + VERSIONINFO into the EXE
+│   ├── Cargo.toml              mem0-monitor 0.1.1 (eframe 0.38, clipboard feature)
+│   └── src/                    api, config, model, theme, widgets, app, views/
+├── gateway/                    Compatibility gateway (server.py), LLM proxy, env template
 ├── packaging/
-│   ├── assets/              App icon generator + generated .ico/.png
-│   └── wix/                 WiX v5 installer definition + license
-├── patches/                 Self-hosted Mem0 patch on top of upstream 94c3fe9
+│   ├── assets/                 Icon generator + generated mem0.ico / mem0.png
+│   └── wix/                    WiX v5 installer source, license, branded BMP assets
+├── patches/                    Self-hosted Mem0 patch on top of upstream 94c3fe9
 ├── scripts/
-│   ├── setup-vps.sh         Prepare a fresh Debian/Ubuntu VPS
-│   └── build-msi.ps1        Build the Windows binary + MSI locally
-└── .github/workflows/       Build Windows MSI (tag or manual dispatch)
+│   ├── setup-vps.sh            Prepare a fresh Debian/Ubuntu VPS
+│   └── build-msi.ps1           Build the release binary + MSI + portable ZIP locally
+└── .github/workflows/          Tag/dispatch workflow: build Windows MSI and release
 ```
 
 ## Requirements
 
-- Linux VPS (Debian 12 / Ubuntu 22.04+ recommended), Docker Engine + Compose plugin, Python 3.10+
-- An OpenAI-compatible LLM/embedding provider (the example uses Gemini via `llm_proxy.py` and `GOOGLE_API_KEY`; any OpenAI-compatible endpoint also works)
-- Windows 10/11 x64 for the MSI and desktop monitor
-- Build from source: Rust stable, Visual Studio C++ build tools on Windows
+- **VPS** - Linux (Debian 12 / Ubuntu 22.04+ recommended), Docker Engine with Compose plugin, Python 3.10+
+- **Model provider** - any OpenAI-compatible LLM/embedding endpoint; the bundled example uses Gemini through `gateway/llm_proxy.py` with `GOOGLE_API_KEY`
+- **Desktop** - Windows 10/11 x64 for the MSI, portable ZIP and monitor
+- **Build from source** - Rust stable, Visual Studio C++ build tools on Windows; WiX v5 CLI for the MSI
 
 ---
 
@@ -44,16 +126,18 @@ cd mem0
 sudo bash scripts/setup-vps.sh
 ```
 
-This clones upstream Mem0 at `94c3fe9` into `/opt/mem0/official/repo`, applies `patches/mem0-selfhosted-custom.patch`, copies the Compose stack and gateway files, creates the Python venv + systemd unit, and writes two env files:
+The script clones upstream Mem0 at `94c3fe9` into `/opt/mem0/official/repo`, applies `patches/mem0-selfhosted-custom.patch`, copies the Compose stack and gateway files, creates the Python venv + systemd unit and writes two environment files:
 
-- `/opt/mem0/official/.env` — official Mem0 API/dashboard/Postgres/LLM settings
-- `/opt/mem0/gateway.env` — compatibility gateway settings
+- `/opt/mem0/official/.env` - official Mem0 API, dashboard, Postgres and LLM settings
+- `/opt/mem0/gateway.env` - compatibility gateway settings
 
-Fill in the placeholders in both files (`chmod 600` is already set), then start:
+Fill in the placeholders in both files (`chmod 600` is already applied), then start:
 
 ```bash
 sudo START=1 bash scripts/setup-vps.sh
 ```
+
+The script fails fast if placeholder `replace-with` values remain when `START=1`.
 
 Or start manually:
 
@@ -62,13 +146,11 @@ cd /opt/mem0/official && sudo docker compose up -d --build
 sudo systemctl enable --now mem0-server.service
 ```
 
-The script fails fast if placeholder `replace-with` values remain when `START=1`.
-
 ### What runs
 
 | Service | Port | Notes |
 |---|---|---|
-| `mem0-official-mem0-1` (official API) | `127.0.0.1:8888` | Internal only; gateway talks to it |
+| `mem0-official-mem0-1` (official API) | `127.0.0.1:8888` | Internal only; the gateway talks to it |
 | `mem0-official-dashboard-1` | `0.0.0.0:3000` | Official dashboard UI/API |
 | `mem0-official-postgres-1` | `127.0.0.1:8432` | pgvector Postgres |
 | `llm_proxy` | internal `8010` | OpenAI-compatible LLM/embedding fallback proxy |
@@ -86,7 +168,7 @@ The script fails fast if placeholder `replace-with` values remain when `START=1`
 - `GOOGLE_API_KEY` (or comma-separated keys) for the bundled proxy
 - `HISTORY_DB_PATH=/app/history/history.db`, `REQUEST_LOG_RETENTION_DAYS=30`
 
-To use any other OpenAI-compatible provider directly, remove/ignore the `llm_proxy` service and set `OPENAI_BASE_URL` + `OPENAI_API_KEY` in `official/.env`.
+To use another OpenAI-compatible provider directly, remove or ignore the `llm_proxy` service and set `OPENAI_BASE_URL` + `OPENAI_API_KEY` in `official/.env`.
 
 **`/opt/mem0/gateway.env`** (see `gateway/.env.example`):
 
@@ -104,25 +186,26 @@ Generate secrets with `openssl rand -hex 32` and keep both files out of git.
 
 ### Gateway API surface
 
-All `/v1/*` routes require `Authorization: Bearer <MEM0_SERVER_API_KEY>`; `/health` is unauthenticated.
+All `/v1/*`, `/v2/*` and `/v3/*` routes require `Authorization: Bearer <MEM0_SERVER_API_KEY>`; `/health` is unauthenticated. `/search` accepts either the gateway API token or an official dashboard JWT.
 
 | Endpoint | Purpose |
 |---|---|
 | `GET /health` | Gateway + upstream health/version |
-| `GET /v1/stats/` | Memory totals and facets (users, agents, apps, runs) |
+| `GET /v1/ping/`, `GET /v1/stats/` | Auth probe, memory totals and facets (users, agents, apps, runs) |
 | `GET /v1/memories/` | Paginated records (`page`, `page_size`) |
-| `POST /v1/memories/`, `PUT/DELETE /v1/memories/{id}/` | CRUD pass-through to official Mem0 API |
-| `POST /v3/memories/search/`, `/v2/memories/search/`, `/v1/memories/search/` | Search (also `/search`) |
-| `GET /v1/entities/` | Paginated entities |
+| `POST /v1/memories/`, `PUT/DELETE /v1/memories/{id}/` | CRUD pass-through to the official Mem0 API |
+| `POST /v3/memories/add/`, `POST /v3/memories/`, `POST /v2/memories/` | Add memories |
+| `POST /v3/memories/search/`, `/v2/memories/search/`, `/v1/memories/search/`, `/search` | Search |
+| `GET /v1/memories/{id}/history/`, `GET /v1/history/`, `GET /v1/event/{event_id}/` | Memory history, recent history, event lookup |
 | `GET /v1/requests/` | Paginated request log from the official admin API |
-| `POST /v3/memories/add/` | Add memory |
-| `GET /v1/memories/{id}/history/` | Memory history |
+| `GET /v1/entities/`, `GET /v2/entities/`, `DELETE /v1/entities/{entity_type}/{entity_id}/`, `DELETE /v2/entities/{entity_type}/{entity_id}/` | Entity views and deletes |
+| `DELETE /v1/memories/` | Bulk delete |
 
 The gateway caches successful upstream `GET /configure` responses for `MEM0_CONFIG_CACHE_TTL` seconds (default 900) and invalidates the cache on successful `POST /configure`, avoiding repeated upstream calls on every request.
 
 ### TLS / reverse proxy
 
-Expose the gateway (`:8000`) and dashboard (`:3000`) through an HTTPS reverse proxy (Caddy, Nginx, Traefik, or your tunnel provider). Restrict port `3000` to trusted networks or protect it with the dashboard's own login; never publish `8888` or `5432`.
+Expose the gateway (`:8000`) and dashboard (`:3000`) through an HTTPS reverse proxy (Caddy, Nginx, Traefik or your tunnel provider). Restrict port `3000` to trusted networks or protect it with the dashboard's own login; never publish `8888` or `5432`.
 
 ---
 
@@ -131,14 +214,32 @@ Expose the gateway (`:8000`) and dashboard (`:3000`) through an HTTPS reverse pr
 ### Install from a release
 
 1. Download `Mem0Setup.msi` (or `Mem0Monitor-portable-<version>-win64.zip`) from [Releases](https://github.com/Raflyf/mem0/releases/latest).
-2. Run `Mem0Setup.msi` — it installs per-user to `%LOCALAPPDATA%\Programs\Mem0 Monitor` and adds a Start Menu shortcut.
-3. Launch **Mem0 Monitor** and open **Settings** (`5`) to enter:
-   - Gateway URL (e.g. `https://gateway.example.com`)
-   - Gateway API key (`MEM0_SERVER_API_KEY`)
-   - Optional InstaBox API key + machine ID for VPS telemetry
-4. Press **SAVE & RECONNECT**. Config is stored at `%APPDATA%\Mem0Monitor\config.json`.
+2. Run `Mem0Setup.msi`. It installs per-user to `%LOCALAPPDATA%\Programs\Mem0 Monitor` and adds a Start Menu shortcut.
+3. Launch **Mem0 Monitor**. On first run the app opens on **Settings** with the Gateway URL field focused.
+4. Enter the Gateway URL (e.g. `https://gateway.example.com`) and the Gateway API key (`MEM0_SERVER_API_KEY`), then press **SAVE & RECONNECT** (or `Enter`).
+5. Optionally add the InstaBox API key and machine ID in the same view to show VPS telemetry.
 
-The portable zip contains a single `mem0-monitor.exe`; no installer required.
+Settings are stored at `%APPDATA%\Mem0Monitor\config.json`. The portable ZIP contains only `mem0-monitor.exe`; no installer is required.
+
+### Installer behaviour
+
+- Installer dialogs are custom branded WiX panels; the MIT license must be accepted before installation.
+- **Repair** repairs the installed files in place; **Uninstall** asks for confirmation and then removes the app and Start Menu shortcut.
+- User settings in `%APPDATA%\Mem0Monitor` are intentionally kept across uninstall/reinstall.
+- Installed copies of the same major version are upgraded by a newer MSI; older versions are blocked with a clear message.
+
+### Views and shortcuts
+
+| Key | Action |
+|---|---|
+| `1` - `5` | Switch between Overview, Memories, Requests, Entities and Settings |
+| `/` | Focus memory search |
+| `R` | Refresh now |
+| `Enter` | Save from a Settings field |
+| `Ctrl+V` | Paste into any focused text field |
+| `Esc` | Close the open inspector |
+
+The header refresh ring and the auto-refresh switch are also clickable. The auto-refresh interval accepts 5-3600 seconds. The window fits a 1366x768 or larger display at 100-125% scaling.
 
 ### Configuration file
 
@@ -156,16 +257,6 @@ The portable zip contains a single `mem0-monitor.exe`; no installer required.
 
 When no config file exists yet, `MEM0_MONITOR_URL` and `MEM0_MONITOR_API_KEY` seed the gateway fields.
 
-### What the monitor shows
-
-- **Overview `1`** — live connection/latency, 14-day write activity chart with per-day hover counts, latest captures, gateway signal panel, InstaBox VPS telemetry, and ingest mix by agent.
-- **Memories `2`** — searchable ledger with user/agent/app filters and sort modes; click any record to open the inspector with full metadata JSON and copy buttons.
-- **Requests `3`** — request trace with method/status filters, log-scale latency bars, and click-through inspector showing timestamp, auth type, percent-rank latency, and path/id copy actions.
-- **Entities `4`** — facet distribution + sortable entity index; click an entity to see memory share and linked records.
-- **Settings `5`** — edit gateway, API keys, VPS telemetry, and auto-refresh interval; shows config path.
-
-Shortcuts: `1`–`5` switch views, `/` searches memories, `R` refreshes now, `Esc` closes the inspector. The header refresh ring and auto-refresh switch are also clickable. The window fits a 1366×768 or larger display at 100–125% scaling.
-
 ### CLI health check
 
 ```powershell
@@ -178,13 +269,13 @@ Shortcuts: `1`–`5` switch views, `/` searches memories, `R` refreshes now, `Es
 ### Build from source
 
 ```powershell
-# Windows x64, Rust stable with MSVC toolchain
+# Windows x64, Rust stable with the MSVC toolchain
 cargo test --release --manifest-path desktop/Cargo.toml
 cargo build --release --locked --manifest-path desktop/Cargo.toml
 # binary: desktop/target/release/mem0-monitor.exe (or %CARGO_TARGET_DIR%\release\mem0-monitor.exe)
 ```
 
-Optional environment variables during build: `CARGO_TARGET_DIR` redirects the target directory.
+Optional environment variables during build: `CARGO_TARGET_DIR` redirects the target directory. The icon and version resource are embedded by `desktop/build.rs` from `packaging/assets/mem0.ico`.
 
 ### Build the MSI locally
 
@@ -197,44 +288,29 @@ pwsh scripts/build-msi.ps1
 
 Outputs `dist/Mem0Setup.msi` and `dist/Mem0Monitor-portable-<version>-win64.zip`.
 
+Regenerating brand assets is optional; the generated files are checked in:
+
+```powershell
+python packaging/assets/make_icon.py            # packaging/assets/mem0.ico + mem0.png
+python packaging/assets/make_installer_art.py   # packaging/wix/assets/*.bmp
+```
+
+Both asset scripts require Python 3 with Pillow (`pip install pillow`).
+
 ### Releases via GitHub Actions
 
 `.github/workflows/release.yml` runs on `windows-latest`:
 
-- Tag push `v*` → builds binary, MSI, portable zip, and publishes a GitHub Release
-- Manual `workflow_dispatch` (optional `release=true`) → builds artifacts; uploads them as workflow artifacts and publishes a Release when requested
-
----
-
-## 3. Patch notes
-
-`patches/mem0-selfhosted-custom.patch` modifies the upstream Mem0 repo at commit `94c3fe9`:
-
-- Dashboard pages (memories, entities, requests, analytics, export, etc.) show created/updated timestamps with local `HH:mm` time (e.g. `Dec 19, 2026 16:53`) and date tooltips
-- Official API/dashboard adjustments for self-hosted operation (auth/login, models, request log, entity pages, analytics)
-- Companion runtime pieces live in this repo: `deploy/Dockerfile`, `deploy/docker-compose.yml`, `gateway/server.py`, `gateway/llm_proxy.py`
-
-To rebuild the stack on a VPS after changing gateway code only:
-
-```bash
-sudo systemctl restart mem0-server
-```
-
-After changing dashboard files in `/opt/mem0/official/repo`:
-
-```bash
-cd /opt/mem0/official
-sudo docker compose build dashboard
-sudo docker compose up -d --no-deps dashboard
-```
+- **Tag push `v*`** - reads the version from the tag, builds the release binary, MSI and portable ZIP, and publishes a GitHub Release.
+- **Manual `workflow_dispatch`** - builds the same artifacts, uploads them as workflow artifacts, and publishes a Release when `release=true` is selected.
 
 ---
 
 ## Security
 
-- Never commit `.env`, `gateway.env`, admin credentials, or API keys. `.gitignore` excludes env files and `dist/` artifacts.
-- Use long random values for `MEM0_SERVER_API_KEY`, `ADMIN_API_KEY`, `JWT_SECRET`, and `POSTGRES_PASSWORD`.
-- Keep upstream API (`127.0.0.1:8888`) and Postgres (`127.0.0.1:8432`) private.
+- Never commit `.env`, `gateway.env`, admin credentials or API keys. `.gitignore` excludes env files and `dist/` artifacts.
+- Use long random values for `MEM0_SERVER_API_KEY`, `ADMIN_API_KEY`, `JWT_SECRET` and `POSTGRES_PASSWORD`.
+- Keep the upstream API (`127.0.0.1:8888`) and Postgres (`127.0.0.1:8432`) private.
 - Terminate TLS at a reverse proxy; do not send Bearer tokens over plain HTTP outside localhost.
 - Rotate any credential that was ever pasted into logs or chat.
 
@@ -242,13 +318,16 @@ sudo docker compose up -d --no-deps dashboard
 
 | Symptom | Check |
 |---|---|
-| Monitor says **OFFLINE** | Gateway URL reachable from the machine, `https://`/`http://` prefix, `/health` returns 200 |
+| Monitor says **OFFLINE** | Gateway URL reachable from the machine, `https://`/`http://` prefix present, `/health` returns `200` |
 | Monitor says **AUTH ERROR** | `MEM0_SERVER_API_KEY` matches `gateway.env`; no trailing spaces when pasting |
-| Dashboard loads but data empty | Official containers healthy (`docker compose ps`), `ADMIN_API_KEY` in `official/.env` matches `MEM0_UPSTREAM_API_KEY` in `gateway.env` |
-| LLM calls fail / 429 | Check `GOOGLE_API_KEY` in `official/.env`, model availability (`MEM0_DEFAULT_LLM_MODEL`), gateway proxy logs |
-| VPS telemetry unavailable | InstaBox API key + machine ID in Settings; key must belong to the same organisation as the machine |
+| Settings error **Gateway URL required** | Enter the full gateway URL, including the `https://` scheme |
+| Dashboard loads but data is empty | Official containers healthy (`docker compose ps`); `ADMIN_API_KEY` in `official/.env` matches `MEM0_UPSTREAM_API_KEY` in `gateway.env` |
+| LLM calls fail / 429 | Check `GOOGLE_API_KEY` in `official/.env`, model availability (`MEM0_DEFAULT_LLM_MODEL`) and gateway proxy logs |
+| VPS telemetry unavailable | InstaBox API key + machine ID in Settings; the key must belong to the same organisation as the machine |
 | MSI build fails with missing `wix` | Install WiX v5 (`dotnet tool install --global wix --version 5.0.2`) and ensure `~/.dotnet/tools` is on `PATH` |
+| Task Manager or Explorer shows the old icon | Windows caches EXE icons; rebuild the binary (`desktop/build.rs` embeds `mem0.ico`) or restart Explorer |
 
-## License
+## Credits & License
 
-MIT — see [LICENSE](LICENSE). Upstream Mem0 is licensed under Apache-2.0; the patch applies on top of the upstream checkout and retains its license.
+- **Upstream project:** [Mem0](https://github.com/mem0ai/mem0) by the Mem0 maintainers, licensed under Apache-2.0. This repository is derived from Mem0 OSS **v2.2.1** at commit `94c3fe9`; the upstream patch in `patches/` retains its license.
+- **This repository:** gateway compatibility layer, VPS deployment scripts, native desktop monitor, branded installer assets and release automation - MIT, see [LICENSE](LICENSE).

@@ -19,29 +19,73 @@ pub fn overview(app: &mut App, ui: &mut Ui) {
         masthead(ui, "OPERATIONS  /  OVERVIEW", "System pulse", &right);
 
         if !app.snap.errors.is_empty() {
-            let msg = app.snap.errors.join("   /   ");
-            let w = ui.available_width();
-            let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::hover());
-            let p = ui.painter_at(rect);
-            p.rect_filled(rect, CornerRadius::same(4), tint(GOLD, 18));
-            p.rect_stroke(
-                rect,
-                CornerRadius::same(4),
-                Stroke::new(1.0, tint(GOLD, 90)),
-                egui::StrokeKind::Inside,
-            );
-            p.rect_filled(
-                Rect::from_min_size(rect.left_top(), Vec2::new(3.0, rect.height())),
-                CornerRadius::same(1),
-                GOLD,
-            );
-            p.text(
-                Pos2::new(rect.left() + 12.0, rect.center().y),
-                Align2::LEFT_CENTER,
-                truncate(&format!("ATTENTION  /  {msg}"), fit_chars(rect.width() - 24.0, 9.0)),
-                mono_id(8.8),
-                GOLD,
-            );
+            let errors = app.snap.errors.clone();
+            let count = errors.len();
+            let needs_settings = errors.iter().any(|e| {
+                let l = e.to_lowercase();
+                l.contains("gateway url")
+                    || l.contains("authentication")
+                    || l.contains("api key")
+                    || l.contains("settings")
+            });
+            let mut open_settings = false;
+            Frame::new()
+                .fill(tint(GOLD, 16))
+                .stroke(Stroke::new(1.0, tint(GOLD, 95)))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(egui::Margin::symmetric(12, 9))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        let (dot, _) =
+                            ui.allocate_exact_size(Vec2::new(20.0, 20.0), Sense::hover());
+                        let p = ui.painter_at(dot);
+                        p.circle_filled(dot.center(), 8.5, tint(GOLD, 34));
+                        p.circle_stroke(
+                            dot.center(),
+                            8.5,
+                            Stroke::new(1.0, tint(GOLD, 150)),
+                        );
+                        p.text(
+                            dot.center(),
+                            Align2::CENTER_CENTER,
+                            "!",
+                            mono_id(11.0),
+                            GOLD,
+                        );
+                        let reserve = if needs_settings { 104.0 } else { 0.0 };
+                        let text_w = (ui.available_width() - reserve - 8.0).max(140.0);
+                        ui.vertical(|ui| {
+                            ui.set_width(text_w);
+                            ui.label(mono(
+                                if count == 1 {
+                                    "SYNC ISSUE  /  1 ITEM NEEDS ATTENTION".to_string()
+                                } else {
+                                    format!("SYNC ISSUES  /  {count} ITEMS NEED ATTENTION")
+                                },
+                                7.9,
+                                GOLD,
+                            ));
+                            ui.add_space(2.0);
+                            ui.add(
+                                egui::Label::new(mono(errors.join("\n"), 9.0, TEXT)).wrap(),
+                            );
+                        });
+                        if needs_settings {
+                            ui.with_layout(
+                                egui::Layout::top_down(egui::Align::Max),
+                                |ui| {
+                                    if ghost_button(ui, "OPEN SETTINGS", false).clicked() {
+                                        open_settings = true;
+                                    }
+                                },
+                            );
+                        }
+                    });
+                });
+            if open_settings {
+                app.open_settings();
+            }
             ui.add_space(4.0);
         }
 

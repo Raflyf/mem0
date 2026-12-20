@@ -42,6 +42,7 @@ wix build packaging/wix/Mem0Monitor.wxs `
   -d "BinaryPath=$exe" `
   -d "IconPath=$((Resolve-Path 'packaging/assets/mem0.ico').Path)" `
   -d "LicenseRtf=$((Resolve-Path 'packaging/wix/License.rtf').Path)" `
+  -d "ArtDir=$((Resolve-Path 'packaging/wix/assets').Path)" `
   -o dist/Mem0Setup.msi
 if ($LASTEXITCODE -ne 0) { throw "wix build failed" }
 

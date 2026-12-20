@@ -5,7 +5,8 @@ use crate::theme::*;
 use crate::views;
 use chrono::Local;
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, Frame, Margin, Panel, Pos2, Rect, Sense, Stroke, Ui, Vec2,
+    self, Align, Align2, Color32, CornerRadius, Frame, Layout, Margin, Panel, Pos2, Rect, Sense,
+    Stroke, Ui, Vec2,
 };
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -63,10 +64,38 @@ impl Tab {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ToastKind {
+    Success,
+    Info,
+    Warning,
+    Error,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ToastAction {
+    OpenSettings,
+    Retry,
+}
+
 pub struct Toast {
-    pub message: String,
-    pub color: Color32,
+    pub kind: ToastKind,
+    pub title: String,
+    pub body: String,
+    pub action: Option<ToastAction>,
     pub born: Instant,
+    pub ttl: Duration,
+}
+
+impl ToastKind {
+    pub fn accent(self) -> Color32 {
+        match self {
+            ToastKind::Success => MINT,
+            ToastKind::Info => CYAN,
+            ToastKind::Warning => GOLD,
+            ToastKind::Error => RED,
+        }
+    }
 }
 
 pub struct App {
@@ -80,6 +109,7 @@ pub struct App {
     pub last_fetch: Option<Instant>,
     pub started: Instant,
     pub toast: Option<Toast>,
+    pub last_error_key: Option<String>,
 
     // Memories view state
     pub mem_search: String,
@@ -108,6 +138,7 @@ pub struct App {
     pub selected_entity: Option<String>,
     pub show_secret: bool,
     pub focus_search: bool,
+    pub focus_gateway: bool,
     pub boot_anim: f32,
 }
 
@@ -116,6 +147,7 @@ impl App {
         install(&cc.egui_ctx);
         let cfg = Config::load();
         let draft_refresh = cfg.refresh_secs.to_string();
+        let first_run = cfg.gateway_url.trim().is_empty();
         let mut app = Self {
             draft: cfg.clone(),
             draft_refresh,
@@ -123,10 +155,15 @@ impl App {
             snap: Snapshot::default(),
             loading: false,
             rx: None,
-            tab: Tab::Overview,
+            tab: if first_run {
+                Tab::Settings
+            } else {
+                Tab::Overview
+            },
             last_fetch: None,
             started: Instant::now(),
             toast: None,
+            last_error_key: None,
             mem_search: String::new(),
             mem_user: String::new(),
             mem_agent: String::new(),
@@ -147,6 +184,7 @@ impl App {
             selected_entity: None,
             show_secret: false,
             focus_search: false,
+            focus_gateway: first_run,
             boot_anim: 0.0,
         };
         app.refresh();
@@ -167,12 +205,49 @@ impl App {
         });
     }
 
-    pub fn toast(&mut self, msg: impl Into<String>, color: Color32) {
+    fn set_toast(
+        &mut self,
+        kind: ToastKind,
+        title: impl Into<String>,
+        body: impl Into<String>,
+        action: Option<ToastAction>,
+        secs: u64,
+    ) {
         self.toast = Some(Toast {
-            message: msg.into(),
-            color,
+            kind,
+            title: title.into(),
+            body: body.into(),
+            action,
             born: Instant::now(),
+            ttl: Duration::from_secs(secs),
         });
+    }
+
+    pub fn toast_success(&mut self, title: impl Into<String>, body: impl Into<String>) {
+        self.set_toast(ToastKind::Success, title, body, None, 4);
+    }
+
+    pub fn toast_info(&mut self, title: impl Into<String>, body: impl Into<String>) {
+        self.set_toast(ToastKind::Info, title, body, None, 4);
+    }
+
+    pub fn toast_warning(
+        &mut self,
+        title: impl Into<String>,
+        body: impl Into<String>,
+        action: Option<ToastAction>,
+    ) {
+        self.set_toast(ToastKind::Warning, title, body, action, 7);
+    }
+
+    pub fn toast_error(&mut self, title: impl Into<String>, body: impl Into<String>) {
+        self.set_toast(ToastKind::Error, title, body, None, 8);
+    }
+
+    pub fn open_settings(&mut self) {
+        self.goto(Tab::Settings);
+        self.focus_gateway =
+            self.cfg.gateway_url.trim().is_empty() || self.cfg.api_key.trim().is_empty();
     }
 
     pub fn goto(&mut self, tab: Tab) {
@@ -198,22 +273,84 @@ impl App {
     pub fn save_settings(&mut self) {
         let mut next = self.draft.clone();
         next.gateway_url = next.gateway_url.trim().trim_end_matches('/').to_string();
-        let parsed = self
-            .draft_refresh
+        next.api_key = next.api_key.trim().to_string();
+        next.instabox_api_key = next.instabox_api_key.trim().to_string();
+        next.instabox_machine_id = next.instabox_machine_id.trim().to_string();
+        next.instabox_api_base = next
+            .instabox_api_base
             .trim()
-            .parse::<u64>()
-            .unwrap_or(next.refresh_secs)
-            .clamp(5, 3600);
+            .trim_end_matches('/')
+            .to_string();
+
+        if next.gateway_url.is_empty() {
+            self.focus_gateway = true;
+            self.toast_warning(
+                "Gateway URL required",
+                "Enter the full Mem0 gateway URL, for example https://mem0.example.com.",
+                None,
+            );
+            return;
+        }
+        if !next.gateway_url.starts_with("https://") && !next.gateway_url.starts_with("http://") {
+            self.focus_gateway = true;
+            self.toast_warning(
+                "Invalid gateway URL",
+                "The URL must start with https:// or http:// and point at your gateway.",
+                None,
+            );
+            return;
+        }
+        if next.api_key.is_empty() {
+            self.toast_warning(
+                "Gateway API key required",
+                "Add the gateway API key configured as MEM0_SERVER_API_KEY on the VPS.",
+                None,
+            );
+            return;
+        }
+        if !next.instabox_api_base.is_empty()
+            && !next.instabox_api_base.starts_with("https://")
+            && !next.instabox_api_base.starts_with("http://")
+        {
+            self.toast_warning(
+                "Invalid InstaBox API base",
+                "Leave it blank for the default https://api.instabox.sh, or start it with https://.",
+                None,
+            );
+            return;
+        }
+        let parsed = match self.draft_refresh.trim().parse::<u64>() {
+            Ok(secs) if (5..=3600).contains(&secs) => secs,
+            _ => {
+                self.toast_warning(
+                    "Invalid refresh interval",
+                    "Use a whole number between 5 and 3600 seconds.",
+                    None,
+                );
+                return;
+            }
+        };
+
         next.refresh_secs = parsed;
         self.draft_refresh = parsed.to_string();
         self.draft = next.clone();
         match next.save() {
             Ok(path) => {
                 self.cfg = next;
-                self.toast(format!("CONFIG SAVED  ->  {}", path.display()), MINT);
+                self.last_error_key = None;
+                let detail = if self.draft.instabox_api_key.is_empty()
+                    != self.draft.instabox_machine_id.is_empty()
+                {
+                    "Saved. Add both InstaBox fields to enable VPS telemetry.".to_string()
+                } else {
+                    format!("Reconnecting with the new settings. {}", path.display())
+                };
+                self.toast_success("Configuration saved", detail);
                 self.refresh();
             }
-            Err(err) => self.toast(err, RED),
+            Err(err) => {
+                self.toast_error("Could not save configuration", err);
+            }
         }
     }
 
@@ -227,29 +364,79 @@ impl App {
         }
     }
 
+    fn handle_fetch_errors(&mut self) {
+        let errs = self.snap.errors.clone();
+        if errs.is_empty() {
+            self.last_error_key = None;
+            return;
+        }
+        let key = errs.join(" | ");
+        if self.last_error_key.as_deref() == Some(key.as_str()) {
+            return;
+        }
+        self.last_error_key = Some(key);
+        let first = errs.first().cloned().unwrap_or_default();
+        let lower = first.to_lowercase();
+        if lower.contains("gateway url is not configured")
+            || self.cfg.trimmed_gateway().is_empty()
+        {
+            self.toast_warning(
+                "Connect your gateway",
+                "Enter your gateway URL and API key in Settings (5) to start syncing.",
+                Some(ToastAction::OpenSettings),
+            );
+        } else if self.snap.conn == Some(Conn::AuthError) {
+            self.toast_warning(
+                "Authentication failed",
+                first,
+                Some(ToastAction::OpenSettings),
+            );
+        } else if self.snap.conn == Some(Conn::Offline) {
+            self.toast_error("Gateway unreachable", first);
+        } else if errs.len() > 1 {
+            self.toast_warning(
+                format!("{} sync issues", errs.len()),
+                format!("{first}  (+{} more — see Overview)", errs.len() - 1),
+                None,
+            );
+        } else {
+            self.toast_warning("Sync issue", first, None);
+        }
+    }
+
     fn poll_worker(&mut self) {
-        let result = self.rx.as_ref().and_then(|rx| rx.try_recv().ok());
-        if let Some(snap) = result {
-            let errs = snap.errors.len();
-            self.snap = snap;
-            self.loading = false;
-            self.rx = None;
-            self.last_fetch = Some(Instant::now());
-            self.boot_anim = 0.0;
-            if errs > 0 {
-                let msg = self
-                    .snap
-                    .errors
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| "Partial refresh".to_string());
-                self.toast(format!("{errs} ISSUE(S): {msg}"), GOLD);
+        let result = match self.rx.as_ref() {
+            Some(rx) => rx.try_recv(),
+            None => return,
+        };
+        match result {
+            Ok(snap) => {
+                self.snap = snap;
+                self.loading = false;
+                self.rx = None;
+                self.last_fetch = Some(Instant::now());
+                self.boot_anim = 0.0;
+                self.handle_fetch_errors();
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.loading = false;
+                self.rx = None;
+                self.last_fetch = Some(Instant::now());
+                self.snap.conn = Some(Conn::Offline);
+                self.snap.errors =
+                    vec!["Refresh worker stopped unexpectedly. Press R to retry.".to_string()];
+                self.handle_fetch_errors();
             }
         }
     }
 
     fn keys(&mut self, ctx: &egui::Context) {
         if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        let modifiers = ctx.input(|i| i.modifiers);
+        if modifiers.ctrl || modifiers.command || modifiers.alt {
             return;
         }
         let pressed = |key: egui::Key| ctx.input(|i| i.key_pressed(key));
@@ -615,37 +802,190 @@ impl App {
                 );
                 if auto_resp.clicked() {
                     self.cfg.auto_refresh = !self.cfg.auto_refresh;
+                    self.draft.auto_refresh = self.cfg.auto_refresh;
                     let _ = self.cfg.save();
                 }
             });
     }
 
-    fn toast_overlay(&mut self, ctx: &egui::Context) {        let Some(t) = &self.toast else { return };
-        if t.born.elapsed() > Duration::from_secs(5) {
+    fn toast_overlay(&mut self, ctx: &egui::Context) {
+        let Some(t) = &self.toast else { return };
+        let ttl = t.ttl.as_secs_f32();
+        let age = t.born.elapsed().as_secs_f32();
+        if age >= ttl {
             self.toast = None;
             return;
         }
-        let remaining = 5.0 - t.born.elapsed().as_secs_f32();
-        let alpha = (remaining / 0.5).clamp(0.0, 1.0);
-        let msg = t.message.clone();
-        let color = t.color;
+        // Fade out during the last 0.35s and slide up on entry.
+        let fade = ((ttl - age) / 0.35).clamp(0.0, 1.0);
+        let enter = (age / 0.18).clamp(0.0, 1.0);
+        let ease = 1.0 - (1.0 - enter).powi(3);
+        let kind = t.kind;
+        let accent = kind.accent();
+        let title = t.title.clone();
+        let body = t.body.clone();
+        let action = t.action;
+        let width = 388.0_f32.min((ctx.content_rect().width() - 32.0).max(260.0));
+        let mut dismissed = false;
+        let mut chosen: Option<ToastAction> = None;
+
         egui::Area::new(egui::Id::new("toast"))
-            .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -18.0))
+            .anchor(
+                Align2::RIGHT_BOTTOM,
+                Vec2::new(-16.0, -16.0 + (1.0 - ease) * 10.0),
+            )
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 Frame::new()
-                    .fill(tint(Color32::from_rgb(12, 15, 13), (alpha * 248.0) as u8))
-                    .stroke(Stroke::new(1.0, tint(color, (alpha * 160.0) as u8)))
-                    .corner_radius(CornerRadius::same(5))
-                    .inner_margin(Margin::symmetric(14, 9))
+                    .fill(Color32::from_rgba_unmultiplied(
+                        20,
+                        25,
+                        21,
+                        (250.0 * fade) as u8,
+                    ))
+                    .stroke(Stroke::new(1.0, tint(accent, (125.0 * fade) as u8)))
+                    .corner_radius(CornerRadius::same(9))
+                    .inner_margin(Margin {
+                        left: 13,
+                        right: 8,
+                        top: 11,
+                        bottom: 11,
+                    })
                     .show(ui, |ui| {
-                        ui.label(mono(
-                            truncate(&msg, 110),
-                            9.4,
-                            tint(color, (alpha * 255.0) as u8),
-                        ));
+                        ui.set_width(width);
+                        ui.horizontal(|ui| {
+                            let (icon_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(26.0), Sense::hover());
+                            paint_toast_icon(ui.painter(), icon_rect, kind, accent, fade);
+                            ui.add_space(3.0);
+                            ui.vertical(|ui| {
+                                ui.set_width((width - 82.0).max(160.0));
+                                ui.label(
+                                    egui::RichText::new(title.clone())
+                                        .family(egui::FontFamily::Proportional)
+                                        .size(13.4)
+                                        .color(tint(TEXT, (255.0 * fade) as u8)),
+                                );
+                                ui.add_space(2.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(body.clone())
+                                            .family(egui::FontFamily::Proportional)
+                                            .size(11.2)
+                                            .color(tint(DIM, (255.0 * fade) as u8)),
+                                    )
+                                    .wrap(),
+                                );
+                            });
+                            ui.with_layout(Layout::top_down(Align::Max), |ui| {
+                                let (r, resp) =
+                                    ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+                                let p = ui.painter_at(r);
+                                if resp.hovered() {
+                                    p.circle_filled(r.center(), 10.0, tint(CARD_HI, (255.0 * fade) as u8));
+                                }
+                                let c = r.center();
+                                let s = 3.6;
+                                let col = if resp.hovered() {
+                                    tint(TEXT, (255.0 * fade) as u8)
+                                } else {
+                                    tint(FAINT, (255.0 * fade) as u8)
+                                };
+                                p.line_segment(
+                                    [c + Vec2::new(-s, -s), c + Vec2::new(s, s)],
+                                    Stroke::new(1.4, col),
+                                );
+                                p.line_segment(
+                                    [c + Vec2::new(s, -s), c + Vec2::new(-s, s)],
+                                    Stroke::new(1.4, col),
+                                );
+                                if resp.clicked() {
+                                    dismissed = true;
+                                }
+                                resp.on_hover_text("Dismiss");
+                            });
+                        });
+                        if action.is_some() {
+                            ui.add_space(7.0);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let label = match action.unwrap() {
+                                    ToastAction::OpenSettings => "OPEN SETTINGS",
+                                    ToastAction::Retry => "RETRY NOW",
+                                };
+                                if crate::views::ghost_button(ui, label, false).clicked() {
+                                    chosen = action;
+                                }
+                                ui.label(
+                                    egui::RichText::new("NEEDS ATTENTION")
+                                        .family(egui::FontFamily::Monospace)
+                                        .size(7.2)
+                                        .color(tint(accent, (210.0 * fade) as u8)),
+                                );
+                            });
+                        }
                     });
             });
+
+        if dismissed {
+            self.toast = None;
+        } else if let Some(act) = chosen {
+            self.toast = None;
+            match act {
+                ToastAction::OpenSettings => self.open_settings(),
+                ToastAction::Retry => self.refresh(),
+            }
+        }
+    }
+}
+
+fn paint_toast_icon(
+    p: &egui::Painter,
+    rect: Rect,
+    kind: ToastKind,
+    accent: Color32,
+    fade: f32,
+) {
+    let c = rect.center();
+    let a = |alpha: f32| tint(accent, (alpha * fade) as u8);
+    p.circle_filled(c, 12.0, a(30.0));
+    p.circle_stroke(c, 12.0, Stroke::new(1.0, a(135.0)));
+    let col = a(255.0);
+    match kind {
+        ToastKind::Success => {
+            p.line_segment(
+                [c + Vec2::new(-5.0, 0.2), c + Vec2::new(-1.5, 3.8)],
+                Stroke::new(1.8, col),
+            );
+            p.line_segment(
+                [c + Vec2::new(-1.5, 3.8), c + Vec2::new(5.2, -3.6)],
+                Stroke::new(1.8, col),
+            );
+        }
+        ToastKind::Info => {
+            p.circle_filled(c + Vec2::new(0.0, -4.4), 1.35, col);
+            p.line_segment(
+                [c + Vec2::new(0.0, -1.2), c + Vec2::new(0.0, 5.0)],
+                Stroke::new(1.8, col),
+            );
+        }
+        ToastKind::Warning => {
+            p.line_segment(
+                [c + Vec2::new(0.0, -5.4), c + Vec2::new(0.0, 1.0)],
+                Stroke::new(1.9, col),
+            );
+            p.circle_filled(c + Vec2::new(0.0, 4.6), 1.4, col);
+        }
+        ToastKind::Error => {
+            let s = 4.2;
+            p.line_segment(
+                [c + Vec2::new(-s, -s), c + Vec2::new(s, s)],
+                Stroke::new(1.8, col),
+            );
+            p.line_segment(
+                [c + Vec2::new(s, -s), c + Vec2::new(-s, s)],
+                Stroke::new(1.8, col),
+            );
+        }
     }
 }
 

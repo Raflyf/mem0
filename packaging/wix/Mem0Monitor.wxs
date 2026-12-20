@@ -1,22 +1,150 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
-  <Package Name="Mem0 Monitor"
-           Manufacturer="Raflyf"
-           Version="$(var.Version)"
-           UpgradeCode="8c0c1a8e-5a4d-4f7a-9a3e-2f6d1b7c9e41"
-           Scope="perUser"
-           Compressed="yes"
-           InstallerVersion="500">
 
-    <MajorUpgrade DowngradeErrorMessage="A newer version of Mem0 Monitor is already installed." />
-    <MediaTemplate EmbedCab="yes" />
+  <Fragment>
+    <!-- Branded background bitmaps for the custom installer dialogs. -->
+    <Binary Id="Mem0BgWelcome" SourceFile="$(var.ArtDir)\welcome_bg.bmp" />
+    <Binary Id="Mem0BgProgress" SourceFile="$(var.ArtDir)\progress_bg.bmp" />
+    <Binary Id="Mem0BgFinish" SourceFile="$(var.ArtDir)\finish_bg.bmp" />
+    <Binary Id="Mem0BgMaintain" SourceFile="$(var.ArtDir)\maintenance_bg.bmp" />
 
-    <Icon Id="AppIcon.ico" SourceFile="$(var.IconPath)" />
-    <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
-    <Property Id="ARPHELPLINK" Value="https://github.com/Raflyf/mem0" />
-    <Property Id="ARPURLINFOABOUT" Value="https://github.com/Raflyf/mem0" />
+    <UI>
+      <Dialog Id="Mem0WelcomeDlg" Width="370" Height="270" Title="Mem0 Monitor Setup">
+        <Control Id="Background" Type="Bitmap" X="0" Y="0" Width="370" Height="270" TabSkip="no" Text="Mem0BgWelcome" />
+        <Control Id="Title" Type="Text" X="142" Y="28" Width="214" Height="28" Transparent="yes" NoPrefix="yes" Text="Mem0 Monitor" />
+        <Control Id="Subtitle" Type="Text" X="142" Y="58" Width="214" Height="13" Transparent="yes" NoPrefix="yes" Text="Self-hosted memory console for Windows" />
+        <Control Id="Intro" Type="Text" X="142" Y="78" Width="214" Height="30" Transparent="yes" NoPrefix="yes" Text="Connect to your own Mem0 gateway and watch memories, requests, entities and InstaBox telemetry in one native window." />
+        <Control Id="LicenseLabel" Type="Text" X="142" Y="112" Width="214" Height="11" Transparent="yes" NoPrefix="yes" Text="LICENSE AGREEMENT  /  MIT" />
+        <Control Id="LicenseText" Type="ScrollableText" X="142" Y="126" Width="214" Height="82" Sunken="yes" TabSkip="no">
+          <Text SourceFile="$(var.LicenseRtf)" />
+        </Control>
+        <Control Id="LicenseAcceptedCheckBox" Type="CheckBox" X="142" Y="212" Width="214" Height="15" CheckBoxValue="1" Property="LicenseAccepted" Text="I accept the terms of the MIT License" />
+        <Control Id="Install" Type="PushButton" ElevationShield="no" X="238" Y="243" Width="62" Height="17" Default="yes" Text="Install" DisableCondition="LicenseAccepted &lt;&gt; &quot;1&quot;" EnableCondition="LicenseAccepted = &quot;1&quot;">
+          <Publish Event="SpawnWaitDialog" Value="WaitForCostingDlg" Condition="!(wix.WixUICostingPopupOptOut) OR CostingComplete = 1" />
+          <Publish Event="EndDialog" Value="Return" Condition="OutOfDiskSpace &lt;&gt; 1" />
+          <Publish Event="SpawnDialog" Value="OutOfRbDiskDlg" Condition="OutOfDiskSpace = 1 AND OutOfNoRbDiskSpace = 0 AND (PROMPTROLLBACKCOST=&quot;P&quot; OR NOT PROMPTROLLBACKCOST)" />
+          <Publish Event="EndDialog" Value="Return" Condition="OutOfDiskSpace = 1 AND OutOfNoRbDiskSpace = 0 AND PROMPTROLLBACKCOST=&quot;D&quot;" />
+          <Publish Event="EnableRollback" Value="False" Condition="OutOfDiskSpace = 1 AND OutOfNoRbDiskSpace = 0 AND PROMPTROLLBACKCOST=&quot;D&quot;" />
+          <Publish Event="SpawnDialog" Value="OutOfDiskDlg" Condition="(OutOfDiskSpace = 1 AND OutOfNoRbDiskSpace = 1) OR (OutOfDiskSpace = 1 AND PROMPTROLLBACKCOST=&quot;F&quot;)" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="Cancel">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+      </Dialog>
 
+      <Dialog Id="Mem0ProgressDlg" Width="370" Height="270" Title="Mem0 Monitor Setup" Modeless="yes">
+        <Control Id="Background" Type="Bitmap" X="0" Y="0" Width="370" Height="270" TabSkip="no" Text="Mem0BgProgress" />
+        <Control Id="TitleInstall" Type="Text" X="142" Y="30" Width="214" Height="24" Transparent="yes" NoPrefix="yes" Hidden="yes" ShowCondition="NOT Installed" Text="Installing Mem0 Monitor" />
+        <Control Id="TitleMaintain" Type="Text" X="142" Y="30" Width="214" Height="24" Transparent="yes" NoPrefix="yes" Hidden="yes" ShowCondition="Installed AND NOT REMOVE" Text="Updating Mem0 Monitor" />
+        <Control Id="TitleRemove" Type="Text" X="142" Y="30" Width="214" Height="24" Transparent="yes" NoPrefix="yes" Hidden="yes" ShowCondition="MEM0_REMOVED" Text="Removing Mem0 Monitor" />
+        <Control Id="ProgressSub" Type="Text" X="142" Y="60" Width="214" Height="13" Transparent="yes" NoPrefix="yes" Text="This takes a few seconds. Keep the setup window open." />
+        <Control Id="StatusLabel" Type="Text" X="142" Y="132" Width="214" Height="11" Transparent="yes" NoPrefix="yes" Text="STATUS" />
+        <Control Id="ActionText" Type="Text" X="142" Y="145" Width="214" Height="12" Transparent="yes" NoPrefix="yes" Text="Preparing installation...">
+          <Subscribe Event="ActionText" Attribute="Text" />
+        </Control>
+        <Control Id="ProgressBar" Type="ProgressBar" X="142" Y="160" Width="214" Height="10" ProgressBlocks="yes" Text="Progress">
+          <Subscribe Event="SetProgress" Attribute="Progress" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="304" Y="243" Width="56" Height="17" Text="Cancel">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+      </Dialog>
+
+      <Dialog Id="Mem0FinishDlg" Width="370" Height="270" Title="Mem0 Monitor Setup">
+        <Control Id="Background" Type="Bitmap" X="0" Y="0" Width="370" Height="270" TabSkip="no" Text="Mem0BgFinish" />
+        <Control Id="Title" Type="Text" X="142" Y="30" Width="214" Height="26" Transparent="yes" NoPrefix="yes" Hidden="yes" ShowCondition="NOT Installed" Text="Setup complete" />
+        <Control Id="TitleMaint" Type="Text" X="142" Y="30" Width="214" Height="26" Transparent="yes" NoPrefix="yes" Hidden="yes" ShowCondition="Installed AND NOT MEM0_REMOVED" Text="Setup complete" />
+        <Control Id="TitleRemove" Type="Text" X="142" Y="30" Width="214" Height="26" Transparent="yes" NoPrefix="yes" Hidden="yes" ShowCondition="MEM0_REMOVED" Text="Mem0 Monitor removed" />
+        <Control Id="InstallBody" Type="Text" X="142" Y="64" Width="214" Height="34" Transparent="yes" NoPrefix="yes" Hidden="yes" ShowCondition="NOT Installed" Text="Mem0 Monitor [ProductVersion] is installed for this Windows account and ready to connect." />
+        <Control Id="MaintainBody" Type="Text" X="142" Y="64" Width="214" Height="34" Transparent="yes" NoPrefix="yes" Hidden="yes" ShowCondition="Installed AND NOT MEM0_REMOVED" Text="Repair finished. Your Mem0 Monitor installation is up to date." />
+        <Control Id="RemoveBody" Type="Text" X="142" Y="64" Width="214" Height="40" Transparent="yes" NoPrefix="yes" Hidden="yes" ShowCondition="MEM0_REMOVED" Text="The app and Start Menu shortcut were removed. Your settings in %APPDATA%\Mem0Monitor were kept." />
+        <Control Id="InstallPath" Type="Text" X="142" Y="106" Width="214" Height="24" Transparent="yes" NoPrefix="yes" Hidden="yes" ShowCondition="NOT Installed" Text="Installed to %LOCALAPPDATA%\Programs\Mem0 Monitor with a Start Menu shortcut." />
+        <Control Id="LaunchOption" Type="CheckBox" X="142" Y="152" Width="214" Height="15" Property="LAUNCHAPP" CheckBoxValue="1" Hidden="yes" ShowCondition="NOT Installed" Text="Launch Mem0 Monitor now" />
+        <Control Id="Finish" Type="PushButton" X="304" Y="243" Width="56" Height="17" Default="yes" Cancel="yes" Text="Finish">
+          <Publish Event="DoAction" Value="LaunchMonitor" Condition="LAUNCHAPP = 1 AND NOT Installed" />
+          <Publish Event="EndDialog" Value="Return" />
+        </Control>
+      </Dialog>
+
+      <Dialog Id="Mem0MaintenanceDlg" Width="370" Height="270" Title="Mem0 Monitor Setup">
+        <Control Id="Background" Type="Bitmap" X="0" Y="0" Width="370" Height="270" TabSkip="no" Text="Mem0BgMaintain" />
+        <Control Id="Title" Type="Text" X="142" Y="30" Width="214" Height="26" Transparent="yes" NoPrefix="yes" Text="Mem0 Monitor is installed" />
+        <Control Id="Body" Type="Text" X="142" Y="64" Width="214" Height="34" Transparent="yes" NoPrefix="yes" Text="Version [ProductVersion] is already installed for this Windows account. Repair the files, uninstall, or close this window." />
+        <Control Id="Repair" Type="PushButton" ElevationShield="no" X="178" Y="243" Width="58" Height="17" Text="Repair">
+          <Publish Event="ReinstallMode" Value="ecmus" />
+          <Publish Event="Reinstall" Value="All" />
+          <Publish Event="EndDialog" Value="Return" />
+        </Control>
+        <Control Id="Uninstall" Type="PushButton" ElevationShield="no" X="240" Y="243" Width="60" Height="17" Text="Uninstall">
+          <Publish Event="NewDialog" Value="Mem0ConfirmRemoveDlg" />
+        </Control>
+        <Control Id="Close" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="Close">
+          <Publish Event="SpawnDialog" Value="CancelDlg" />
+        </Control>
+      </Dialog>
+
+      <Dialog Id="Mem0ConfirmRemoveDlg" Width="370" Height="270" Title="Mem0 Monitor Setup">
+        <Control Id="Background" Type="Bitmap" X="0" Y="0" Width="370" Height="270" TabSkip="no" Text="Mem0BgMaintain" />
+        <Control Id="Title" Type="Text" X="142" Y="30" Width="214" Height="26" Transparent="yes" NoPrefix="yes" Text="Remove Mem0 Monitor?" />
+        <Control Id="Body" Type="Text" X="142" Y="66" Width="214" Height="52" Transparent="yes" NoPrefix="yes" Text="This removes the app and its Start Menu shortcut for this Windows account. Your settings in %APPDATA%\Mem0Monitor stay on disk for a future reinstall." />
+        <Control Id="Remove" Type="PushButton" ElevationShield="no" X="232" Y="243" Width="66" Height="17" Default="yes" Text="Remove">
+          <Publish Event="[MEM0_REMOVED]" Value="1" />
+          <Publish Event="Remove" Value="All" />
+          <Publish Event="EndDialog" Value="Return" />
+        </Control>
+        <Control Id="Back" Type="PushButton" X="304" Y="243" Width="56" Height="17" Cancel="yes" Text="Back">
+          <Publish Event="NewDialog" Value="Mem0MaintenanceDlg" />
+        </Control>
+      </Dialog>
+    </UI>
+  </Fragment>
+
+  <Fragment>
+    <UI Id="Mem0SetupUI">
+      <TextStyle Id="Mem0Title" FaceName="Segoe UI" Size="18" Bold="yes" />
+      <TextStyle Id="Mem0Body" FaceName="Segoe UI" Size="9" />
+      <TextStyle Id="Mem0Small" FaceName="Consolas" Size="7" />
+      <Property Id="DefaultUIFont" Value="Mem0Body" />
+
+      <DialogRef Id="Mem0WelcomeDlg" />
+      <DialogRef Id="Mem0ProgressDlg" />
+      <DialogRef Id="Mem0FinishDlg" />
+      <DialogRef Id="Mem0MaintenanceDlg" />
+      <DialogRef Id="Mem0ConfirmRemoveDlg" />
+
+      <DialogRef Id="ErrorDlg" />
+      <DialogRef Id="FatalError" />
+      <DialogRef Id="FilesInUse" />
+      <DialogRef Id="MsiRMFilesInUse" />
+      <DialogRef Id="UserExit" />
+      <DialogRef Id="CancelDlg" />
+      <DialogRef Id="WaitForCostingDlg" />
+      <DialogRef Id="OutOfDiskDlg" />
+      <DialogRef Id="OutOfRbDiskDlg" />
+
+      <InstallUISequence>
+        <Show Dialog="Mem0WelcomeDlg" Before="Mem0ProgressDlg" Condition="NOT Installed" />
+        <Show Dialog="Mem0MaintenanceDlg" Before="Mem0ProgressDlg" Condition="Installed" />
+        <Show Dialog="Mem0ProgressDlg" Before="ExecuteAction" />
+        <Show Dialog="Mem0FinishDlg" OnExit="success" />
+      </InstallUISequence>
+      <AdminUISequence>
+        <Show Dialog="Mem0ProgressDlg" Before="ExecuteAction" />
+        <Show Dialog="Mem0FinishDlg" OnExit="success" />
+      </AdminUISequence>
+    </UI>
+    <UIRef Id="WixUI_Common" />
+  </Fragment>
+
+  <?foreach WIXUIARCH in X86;X64;A64 ?>
+  <Fragment>
+    <UI Id="Mem0SetupUI_$(WIXUIARCH)" />
+    <UIRef Id="Mem0SetupUI" />
+  </Fragment>
+  <?endforeach?>
+
+  <Fragment>
     <StandardDirectory Id="LocalAppDataFolder">
       <Directory Id="ProgramsFolder" Name="Programs">
         <Directory Id="INSTALLFOLDER" Name="Mem0 Monitor" />
@@ -34,7 +162,7 @@
         <Shortcut Id="StartMenuShortcut"
                   Directory="AppMenuFolder"
                   Name="Mem0 Monitor"
-                  Description="Native desktop monitor for a self-hosted Mem0 stack"
+                  Description="Native Windows desktop monitor for a self-hosted Mem0 stack"
                   WorkingDirectory="INSTALLFOLDER"
                   Advertise="yes"
                   Icon="AppIcon.ico" />
@@ -45,7 +173,37 @@
       <ComponentRef Id="MainExecutable" />
     </Feature>
 
-    <ui:WixUI Id="WixUI_Minimal" />
+    <CustomAction Id="LaunchMonitor"
+                  FileRef="Mem0MonitorExe"
+                  ExeCommand=""
+                  Execute="immediate"
+                  Return="asyncNoWait" />
+  </Fragment>
+
+  <Package Name="Mem0 Monitor"
+           Manufacturer="Raflyf"
+           Version="$(var.Version)"
+           UpgradeCode="8c0c1a8e-5a4d-4f7a-9a3e-2f6d1b7c9e41"
+           Scope="perUser"
+           Compressed="yes"
+           InstallerVersion="500">
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Mem0 Monitor is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="AppIcon.ico" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon.ico" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/Raflyf/mem0" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/Raflyf/mem0" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <Property Id="ARPCOMMENTS" Value="Native Windows desktop monitor for a self-hosted Mem0 stack" />
+    <Property Id="LAUNCHAPP" Value="1" />
+
+    <!-- Shared error/fatal dialogs pick up the same brand art. -->
+    <WixVariable Id="WixUIBannerBmp" Value="$(var.ArtDir)\banner.bmp" />
+    <WixVariable Id="WixUIDialogBmp" Value="$(var.ArtDir)\dialog_bg.bmp" />
     <WixVariable Id="WixUILicenseRtf" Value="$(var.LicenseRtf)" />
+
+    <ui:WixUI Id="Mem0SetupUI" />
   </Package>
 </Wix>

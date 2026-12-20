@@ -88,8 +88,20 @@ fn valid_url(url: &str) -> bool {
 fn fetch_vps(cfg: &Config) -> (Option<VpsMachine>, Option<String>) {
     let key = cfg.instabox_api_key.trim();
     let machine_id = cfg.instabox_machine_id.trim();
-    if key.is_empty() || machine_id.is_empty() {
+    if key.is_empty() && machine_id.is_empty() {
         return (None, None);
+    }
+    if key.is_empty() {
+        return (
+            None,
+            Some("VPS telemetry disabled: InstaBox API key is missing.".to_string()),
+        );
+    }
+    if machine_id.is_empty() {
+        return (
+            None,
+            Some("VPS telemetry disabled: Machine ID is missing.".to_string()),
+        );
     }
     let base = {
         let raw = cfg.instabox_api_base.trim().trim_end_matches('/');
@@ -207,7 +219,7 @@ pub fn fetch_snapshot(cfg: &Config) -> Snapshot {
     let base = cfg.trimmed_gateway();
     if base.is_empty() || !valid_url(&base) {
         snap.conn = Some(Conn::Offline);
-        errors.push("Gateway URL is not configured (Settings tab).".to_string());
+        errors.push("Gateway URL is not configured.".to_string());
         snap.errors = errors;
         snap.fetched_at = Some(Local::now());
         snap.latency_ms = started.elapsed().as_millis();

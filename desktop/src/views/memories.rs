@@ -307,12 +307,15 @@ pub fn memory_drawer(app: &mut App, ui: &mut Ui) {
                     ui.horizontal(|ui| {
                         if ghost_button(ui, "COPY TEXT", false).clicked() {
                             ui.ctx().copy_text(m.memory.clone());
+                            app.toast_info("Copied to clipboard", "Memory text copied.");
                         }
                         if ghost_button(ui, "COPY ID", false).clicked() {
                             ui.ctx().copy_text(m.id.clone());
+                            app.toast_info("Copied to clipboard", "Memory ID copied.");
                         }
                         if ghost_button(ui, "COPY JSON", false).clicked() {
                             ui.ctx().copy_text(metadata_pretty(&m));
+                            app.toast_info("Copied to clipboard", "Metadata JSON copied.");
                         }
                     });
                     if let Some(same) = m.agent_id.as_deref() {

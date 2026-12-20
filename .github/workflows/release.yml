@@ -54,6 +54,7 @@ jobs:
           $bin = (Resolve-Path "desktop/target/release/mem0-monitor.exe").Path
           $icon = (Resolve-Path "packaging/assets/mem0.ico").Path
           $license = (Resolve-Path "packaging/wix/License.rtf").Path
+          $art = (Resolve-Path "packaging/wix/assets").Path
           wix extension add -g WixToolset.UI.wixext/5.0.2
           wix build packaging/wix/Mem0Monitor.wxs `
             -arch x64 `
@@ -62,6 +63,7 @@ jobs:
             -d "BinaryPath=$bin" `
             -d "IconPath=$icon" `
             -d "LicenseRtf=$license" `
+            -d "ArtDir=$art" `
             -o dist/Mem0Setup.msi
           Get-Item dist/Mem0Setup.msi | Select-Object Name, Length
 
