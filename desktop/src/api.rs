@@ -74,6 +74,35 @@ impl Client {
         self.send_json("PUT", path, body)
     }
 
+    fn delete(&self, path: &str) -> Result<String, ApiError> {
+        let url = format!("{}{}", self.base, path);
+        let mut req = self
+            .agent
+            .request("DELETE", &url)
+            .set("Accept", "application/json")
+            .set(
+                "User-Agent",
+                concat!("mem0-monitor/", env!("CARGO_PKG_VERSION")),
+            );
+        if !self.key.is_empty() {
+            req = req.set("Authorization", &format!("Bearer {}", self.key));
+        }
+        let resp = req.call().map_err(|err| match err {
+            ureq::Error::Status(code, response) => ApiError {
+                status: code,
+                message: extract_detail(&response.into_string().unwrap_or_default()),
+            },
+            ureq::Error::Transport(t) => ApiError {
+                status: 0,
+                message: t.to_string(),
+            },
+        })?;
+        resp.into_string().map_err(|err| ApiError {
+            status: 0,
+            message: format!("Failed reading {path}: {err}"),
+        })
+    }
+
     fn send_json(&self, method: &str, path: &str, body: &serde_json::Value) -> Result<String, ApiError> {
         let url = format!("{}{}", self.base, path);
         let mut req = self
@@ -544,6 +573,144 @@ pub fn decide_review(cfg: &Config, review_id: &str, action: &str) -> Result<(), 
         .post(&format!("/v1/review/{encoded_id}/"), &body)
         .map(|_| ())
         .map_err(|err| err.message)
+}
+
+fn client_for(cfg: &Config) -> Result<Client, String> {
+    let base = cfg.trimmed_gateway();
+    if base.is_empty() || !valid_url(&base) {
+        return Err("Gateway URL is not configured.".to_string());
+    }
+    Ok(Client::new(&base, &cfg.api_key))
+}
+
+pub fn fetch_keys(cfg: &Config) -> Result<Vec<AccessKeyItem>, String> {
+    client_for(cfg)?
+        .get_json::<AccessKeyList>("/v1/access/keys/")
+        .map(|r| r.results)
+        .map_err(|e| e.message)
+}
+
+pub fn create_key(
+    cfg: &Config,
+    name: &str,
+    scopes: &[String],
+    user_id: &str,
+    app_id: &str,
+    days: Option<u64>,
+) -> Result<CreatedAccessKey, String> {
+    let mut body = serde_json::json!({ "name": name.trim(), "scopes": scopes });
+    if !user_id.trim().is_empty() {
+        body["user_id"] = serde_json::json!(user_id.trim());
+    }
+    if !app_id.trim().is_empty() {
+        body["app_id"] = serde_json::json!(app_id.trim());
+    }
+    if let Some(d) = days {
+        body["expires_in_days"] = serde_json::json!(d);
+    }
+    let raw = client_for(cfg)?
+        .post("/v1/access/keys/", &body)
+        .map_err(|e| e.message)?;
+    serde_json::from_str(&raw).map_err(|e| format!("Invalid key response: {e}"))
+}
+
+pub fn revoke_key(cfg: &Config, key_id: &str) -> Result<(), String> {
+    let enc = encode_path_segment(key_id);
+    client_for(cfg)?
+        .delete(&format!("/v1/access/keys/{enc}/"))
+        .map(|_| ())
+        .map_err(|e| e.message)
+}
+
+pub fn fetch_audit(cfg: &Config, limit: u32) -> Result<AuditPage, String> {
+    client_for(cfg)?
+        .get_json::<AuditPage>(&format!("/v1/audit/?limit={limit}"))
+        .map_err(|e| e.message)
+}
+
+pub fn add_memory(cfg: &Config, text: &str, user_id: &str, app_id: &str, kind: &str) -> Result<String, String> {
+    let mut body = serde_json::json!({
+        "messages": [{"role": "user", "content": text.trim()}],
+        "user_id": if user_id.trim().is_empty() { "rafly" } else { user_id.trim() },
+        "infer": false,
+        "metadata": { "kind": if kind.trim().is_empty() { "project_learning" } else { kind.trim() } }
+    });
+    if !app_id.trim().is_empty() {
+        body["app_id"] = serde_json::json!(app_id.trim());
+    }
+    let raw = client_for(cfg)?
+        .post("/v1/memories/", &body)
+        .map_err(|e| e.message)?;
+    let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
+    Ok(parsed
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("SUCCEEDED")
+        .to_string())
+}
+
+pub fn update_memory(cfg: &Config, id: &str, text: &str) -> Result<(), String> {
+    let enc = encode_path_segment(id);
+    client_for(cfg)?
+        .put(&format!("/v1/memories/{enc}/"), &serde_json::json!({ "text": text.trim() }))
+        .map(|_| ())
+        .map_err(|e| e.message)
+}
+
+pub fn delete_memory(cfg: &Config, id: &str) -> Result<(), String> {
+    let enc = encode_path_segment(id);
+    client_for(cfg)?
+        .delete(&format!("/v1/memories/{enc}/"))
+        .map(|_| ())
+        .map_err(|e| e.message)
+}
+
+pub fn search_memories_live(cfg: &Config, query: &str, app_id: &str) -> Result<Vec<Memory>, String> {
+    let mut body = serde_json::json!({ "query": query.trim(), "top_k": 20 });
+    if !app_id.trim().is_empty() {
+        body["app_id"] = serde_json::json!(app_id.trim());
+    }
+    let raw = client_for(cfg)?
+        .post("/v1/memories/search/", &body)
+        .map_err(|e| e.message)?;
+    let page: MemoryPage = serde_json::from_str(&raw).map_err(|e| format!("Invalid search response: {e}"))?;
+    Ok(page.results)
+}
+
+pub fn fetch_memory_history(cfg: &Config, id: &str) -> Result<Vec<MemoryHistoryItem>, String> {
+    let enc = encode_path_segment(id);
+    let client = client_for(cfg)?;
+    client
+        .get_json::<Vec<MemoryHistoryItem>>(&format!("/v1/memories/{enc}/history/"))
+        .map_err(|e| e.message)
+}
+
+pub fn fetch_memory_relations(cfg: &Config, id: &str) -> Result<Vec<MemoryRelationItem>, String> {
+    let enc = encode_path_segment(id);
+    client_for(cfg)?
+        .get_json::<MemoryRelationsResp>(&format!("/v1/memories/{enc}/relations/"))
+        .map(|r| r.relations)
+        .map_err(|e| e.message)
+}
+
+pub fn forget_preview(cfg: &Config, query: &str, app_id: &str) -> Result<ForgetPreview, String> {
+    let mut body = serde_json::json!({ "query": query.trim(), "limit": 20 });
+    if !app_id.trim().is_empty() {
+        body["app_id"] = serde_json::json!(app_id.trim());
+    }
+    let raw = client_for(cfg)?
+        .post("/v1/forget/preview/", &body)
+        .map_err(|e| e.message)?;
+    serde_json::from_str(&raw).map_err(|e| format!("Invalid preview response: {e}"))
+}
+
+pub fn forget_execute(cfg: &Config, token: &str, ids: &[String]) -> Result<u64, String> {
+    let body = serde_json::json!({ "token": token, "confirm": true, "ids": ids });
+    let raw = client_for(cfg)?
+        .post("/v1/forget/execute/", &body)
+        .map_err(|e| e.message)?;
+    let val: serde_json::Value = serde_json::from_str(&raw).unwrap_or_default();
+    Ok(val.get("deleted").and_then(|v| v.as_u64()).unwrap_or(0))
 }
 
 #[cfg(test)]

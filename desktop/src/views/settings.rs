@@ -1,7 +1,7 @@
 use super::*;
 use crate::app::UpdateStatus;
 use crate::config::Config;
-use crate::model::Conn;
+use crate::model::{fmt_date_time, Conn};
 use crate::theme::{self, AmbientKind, ThemeId};
 use crate::update;
 use eframe::egui::{
@@ -36,8 +36,8 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
         let url_trim = app.draft.gateway_url.trim();
         let url_err = if url_trim.is_empty() {
             Some("Required — enter the full URL of your Mem0 gateway.")
-        } else if !(url_trim.starts_with("https://") || url_trim.starts_with("http://")) {
-            Some("Must start with https:// or http://.")
+        } else if !crate::api::valid_url(url_trim) {
+            Some("Use a valid http:// or https:// URL without spaces or query parameters.")
         } else {
             None
         };
@@ -47,13 +47,10 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
             None
         };
         let base_trim = app.draft.instabox_api_base.trim();
-        let base_err = if base_trim.is_empty()
-            || base_trim.starts_with("https://")
-            || base_trim.starts_with("http://")
-        {
+        let base_err = if base_trim.is_empty() || crate::api::valid_url(base_trim) {
             None
         } else {
-            Some("Must start with https:// or http:// (blank uses api.instabox.sh).")
+            Some("Use a valid http:// or https:// URL (blank uses api.instabox.sh).")
         };
         let refresh_trim = app.draft_refresh.trim();
         let refresh_err = match refresh_trim.parse::<u64>() {
@@ -283,7 +280,231 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
         if submit {
             app.save_settings();
         }
+
+        ui.add_space(12.0);
+        access_keys_card(app, ui);
+        ui.add_space(10.0);
+        audit_log_card(app, ui);
     });
+}
+
+fn access_keys_card(app: &mut App, ui: &mut Ui) {
+    let mut reload = false;
+    let mut create = false;
+    let mut revoke_id: Option<String> = None;
+    let mut copy_token: Option<String> = None;
+    let mut clear_created = false;
+
+    card().show(ui, |ui| {
+        section_head(ui, "G", "ACCESS KEYS", "SCOPED M0K TOKENS");
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(mono(
+                "Issue least-privilege m0k_ tokens for harnesses (master key required).",
+                8.4,
+                col_faint(),
+            ));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let busy = app.ops.keys_loading;
+                if ui
+                    .add_enabled(!busy, |ui: &mut Ui| {
+                        ghost_button(ui, if busy { "LOADING..." } else { "REFRESH" }, false)
+                    })
+                    .clicked()
+                {
+                    reload = true;
+                }
+            });
+        });
+
+        if let Some(created) = app.ops.created_key.clone() {
+            ui.add_space(6.0);
+            Frame::new()
+                .fill(tint(col_mint(), 20))
+                .stroke(Stroke::new(1.0, tint(col_mint(), 110)))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(Margin::same(10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(mono(
+                        format!("NEW KEY '{}'  —  COPY NOW (SHOWN ONCE)", created.name),
+                        8.4,
+                        col_mint(),
+                    ));
+                    ui.add_space(3.0);
+                    ui.add(egui::Label::new(mono(&created.token, 9.4, col_text())).wrap());
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if primary_button(ui, "COPY TOKEN").clicked() {
+                            copy_token = Some(created.token.clone());
+                        }
+                        if ghost_button(ui, "DISMISS", false).clicked() {
+                            clear_created = true;
+                        }
+                    });
+                });
+        }
+
+        if let Some(err) = app.ops.keys_error.as_deref() {
+            ui.add_space(6.0);
+            ui.add(egui::Label::new(mono(format!("Keys: {err}"), 8.4, col_gold())).wrap());
+        }
+
+        ui.add_space(8.0);
+        hairline(ui);
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+            filter_input(ui, "name", "claude-code / opencode", &mut app.ops.key_name, 200.0);
+            filter_input(ui, "user", "optional user_id", &mut app.ops.key_user, 150.0);
+            filter_input(ui, "app", "optional app_id", &mut app.ops.key_app, 150.0);
+            filter_input(ui, "days", "365", &mut app.ops.key_days, 100.0);
+        });
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(10.0, 4.0);
+            ui.label(mono("SCOPES", 7.8, col_faint()));
+            ui.checkbox(&mut app.ops.key_read, mono("read", 8.4, col_text()));
+            ui.checkbox(&mut app.ops.key_write, mono("write", 8.4, col_text()));
+            ui.checkbox(&mut app.ops.key_delete, mono("delete", 8.4, col_text()));
+            ui.checkbox(&mut app.ops.key_admin, mono("admin", 8.4, col_gold()));
+            let busy = app.ops.key_action_rx.is_some();
+            if ui
+                .add_enabled(!busy && !app.ops.key_name.trim().is_empty(), |ui: &mut Ui| {
+                    primary_button(ui, if busy { "WORKING..." } else { "CREATE KEY" })
+                })
+                .clicked()
+            {
+                create = true;
+            }
+        });
+
+        ui.add_space(8.0);
+        hairline(ui);
+        ui.add_space(6.0);
+        if app.ops.keys.is_empty() {
+            ui.label(mono("No active scoped keys loaded.", 8.4, col_faint()));
+        } else {
+            for k in &app.ops.keys {
+                inset().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(mono(&k.name, 9.2, col_text()));
+                        for s in &k.scopes {
+                            chip(ui, s, col_accent(), false);
+                        }
+                        if let Some(a) = k.app_id.as_deref() {
+                            chip(ui, &format!("app:{a}"), col_dim(), false);
+                        }
+                        if let Some(u) = k.user_id.as_deref() {
+                            chip(ui, &format!("user:{u}"), col_dim(), false);
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if k.revoked_at.is_some() {
+                                chip(ui, "REVOKED", col_red(), false);
+                            } else if ghost_button(ui, "REVOKE", false).clicked() {
+                                revoke_id = Some(k.id.clone());
+                            }
+                        });
+                    });
+                    ui.label(mono(
+                        format!(
+                            "id={}  ·  created {}  ·  last used {}",
+                            truncate(&k.id, 18),
+                            fmt_date_time(k.created_at.as_deref()),
+                            k.last_used_at
+                                .as_deref()
+                                .map(|s| fmt_date_time(Some(s)))
+                                .unwrap_or_else(|| "never".into())
+                        ),
+                        7.8,
+                        col_faint(),
+                    ));
+                });
+                ui.add_space(4.0);
+            }
+        }
+    });
+
+    if let Some(tok) = copy_token {
+        ui.ctx().copy_text(tok);
+        app.toast_info("Token copied", "Store this token securely; it cannot be shown again.");
+    }
+    if clear_created {
+        app.ops.created_key = None;
+    }
+    if reload {
+        app.load_keys();
+    }
+    if create {
+        app.create_access_key();
+    }
+    if let Some(id) = revoke_id {
+        app.revoke_access_key(id);
+    }
+}
+
+fn audit_log_card(app: &mut App, ui: &mut Ui) {
+    let mut reload = false;
+    card().show(ui, |ui| {
+        section_head(
+            ui,
+            "H",
+            "AUDIT LOG",
+            &format!("{} TOTAL", app.ops.audit_total),
+        );
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(mono(
+                "Mutations and scoped-key operations recorded by the gateway.",
+                8.4,
+                col_faint(),
+            ));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let busy = app.ops.audit_loading;
+                if ui
+                    .add_enabled(!busy, |ui: &mut Ui| {
+                        ghost_button(ui, if busy { "LOADING..." } else { "REFRESH" }, false)
+                    })
+                    .clicked()
+                {
+                    reload = true;
+                }
+            });
+        });
+        if let Some(err) = app.ops.audit_error.as_deref() {
+            ui.add_space(6.0);
+            ui.add(egui::Label::new(mono(format!("Audit: {err}"), 8.4, col_gold())).wrap());
+        }
+        ui.add_space(6.0);
+        if app.ops.audit.is_empty() {
+            ui.label(mono("No audit entries loaded.", 8.4, col_faint()));
+        } else {
+            ScrollArea::vertical()
+                .id_salt("audit_log_scroll")
+                .max_height(260.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for row in &app.ops.audit {
+                        inset().show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(mono(fmt_date_time(row.created_at.as_deref()), 7.8, col_faint()));
+                                chip(ui, &row.action, col_accent(), false);
+                                ui.label(mono(row.actor.as_deref().unwrap_or("master"), 8.0, col_dim()));
+                                if let Some(tgt) = row.target.as_deref() {
+                                    ui.label(mono(truncate(tgt, 34), 8.0, col_text()));
+                                }
+                            });
+                        });
+                        ui.add_space(3.0);
+                    }
+                });
+        }
+    });
+    if reload {
+        app.load_audit();
+    }
 }
 
 fn appearance_card(app: &mut App, ui: &mut Ui) {
@@ -829,11 +1050,11 @@ fn connection_banner(app: &App, ui: &mut Ui) {
                 "Enter your Mem0 gateway URL, then press Save & Reconnect.".to_string()
             },
         ))
-    } else if !(url.starts_with("https://") || url.starts_with("http://")) {
+    } else if !crate::api::valid_url(url) {
         Some((
             col_gold(),
             "CHECK GATEWAY URL",
-            "The gateway URL must start with https:// or http://.".to_string(),
+            "Use a valid http:// or https:// URL without spaces or query parameters.".to_string(),
         ))
     } else if key_empty {
         Some((

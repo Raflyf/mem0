@@ -391,6 +391,130 @@ pub struct ReviewPage {
     pub total: u64,
 }
 
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct AccessKeyItem {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    #[serde(default)]
+    pub user_id: Option<String>,
+    #[serde(default)]
+    pub app_id: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+    #[serde(default)]
+    pub revoked_at: Option<String>,
+    #[serde(default)]
+    pub last_used_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct AccessKeyList {
+    #[serde(default)]
+    pub results: Vec<AccessKeyItem>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct CreatedAccessKey {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub token: String,
+    #[serde(default)]
+    pub scopes: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct AuditItem {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub actor: Option<String>,
+    #[serde(default)]
+    pub action: String,
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct AuditPage {
+    #[serde(default)]
+    pub results: Vec<AuditItem>,
+    #[serde(default)]
+    pub total: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct MemoryHistoryItem {
+    #[serde(default)]
+    pub event: Option<String>,
+    #[serde(default)]
+    pub old_memory: Option<String>,
+    #[serde(default)]
+    pub new_memory: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct MemoryRelationItem {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub relation: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub direction: String,
+    #[serde(default)]
+    pub memory_id: String,
+    #[serde(default)]
+    pub memory: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct MemoryRelationsResp {
+    #[serde(default)]
+    pub relations: Vec<MemoryRelationItem>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ForgetCandidate {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub memory: String,
+    #[serde(default)]
+    pub score: Option<f64>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub app_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ForgetPreview {
+    #[serde(default)]
+    pub token: String,
+    #[serde(default)]
+    pub query: String,
+    #[serde(default)]
+    pub candidates: Vec<ForgetCandidate>,
+    #[serde(default)]
+    pub count: u64,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+}
+
 // ---------------------------------------------------------------------------
 // Memory graph (gateway /v1/graph/): nodes are memories, edges are explicit
 // relations or implicit links (similar/session/file/project).

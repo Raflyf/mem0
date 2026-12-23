@@ -112,6 +112,88 @@ impl ToastKind {
 }
 
 #[derive(Clone, Debug)]
+pub enum UpdateDownload {
+    Idle,
+    Downloading {
+        is_msi: bool,
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    Ready {
+        path: std::path::PathBuf,
+        is_msi: bool,
+        launched: bool,
+    },
+    Failed(String),
+}
+
+impl Default for UpdateDownload {
+    fn default() -> Self {
+        Self::Idle
+    }
+}
+
+/// State for v0.1.5 operator panels: scoped API keys, audit log, memory CRUD,
+/// drawer history/relations, semantic search, and two-step semantic forget.
+#[derive(Default)]
+pub struct OpsState {
+    // Access keys
+    pub keys: Vec<AccessKeyItem>,
+    pub keys_loading: bool,
+    pub keys_error: Option<String>,
+    pub keys_rx: Option<mpsc::Receiver<Result<Vec<AccessKeyItem>, String>>>,
+    pub created_key: Option<CreatedAccessKey>,
+    pub key_name: String,
+    pub key_user: String,
+    pub key_app: String,
+    pub key_days: String,
+    pub key_read: bool,
+    pub key_write: bool,
+    pub key_delete: bool,
+    pub key_admin: bool,
+    pub key_action_rx: Option<mpsc::Receiver<Result<Option<CreatedAccessKey>, String>>>,
+
+    // Audit log
+    pub audit: Vec<AuditItem>,
+    pub audit_total: u64,
+    pub audit_loading: bool,
+    pub audit_error: Option<String>,
+    pub audit_rx: Option<mpsc::Receiver<Result<AuditPage, String>>>,
+
+    // Memory CRUD & semantic search
+    pub mem_add_open: bool,
+    pub mem_add_text: String,
+    pub mem_add_app: String,
+    pub mem_add_kind: String,
+    pub mem_edit_id: Option<String>,
+    pub mem_edit_text: String,
+    pub mem_delete_confirm: Option<String>,
+    pub mem_op_busy: bool,
+    pub mem_op_rx: Option<mpsc::Receiver<Result<String, String>>>,
+    pub mem_sem_open: bool,
+    pub mem_sem_query: String,
+    pub mem_sem_busy: bool,
+    pub mem_sem_results: Option<Vec<Memory>>,
+    pub mem_sem_rx: Option<mpsc::Receiver<Result<Vec<Memory>, String>>>,
+
+    // Memory drawer live history + relations
+    pub mem_detail_for: Option<String>,
+    pub mem_history: Vec<MemoryHistoryItem>,
+    pub mem_relations: Vec<MemoryRelationItem>,
+    pub mem_detail_rx: Option<mpsc::Receiver<(String, Vec<MemoryHistoryItem>, Vec<MemoryRelationItem>)>>,
+
+    // Two-step semantic forget
+    pub forget_open: bool,
+    pub forget_query: String,
+    pub forget_app: String,
+    pub forget_preview: Option<ForgetPreview>,
+    pub forget_selected: std::collections::HashSet<String>,
+    pub forget_confirm: bool,
+    pub forget_busy: bool,
+    pub forget_preview_rx: Option<mpsc::Receiver<Result<ForgetPreview, String>>>,
+    pub forget_exec_rx: Option<mpsc::Receiver<Result<u64, String>>>,
+}
+
 pub enum UpdateStatus {
     Idle,
     Checking,
@@ -208,12 +290,17 @@ pub struct App {
     pub focus_search: bool,
     pub focus_gateway: bool,
 
-    // Update check
+    // Update check & native in-app download
     pub update_status: UpdateStatus,
     pub update_popup: bool,
     pub update_interactive: bool,
     pub update_rx: Option<mpsc::Receiver<Result<update::UpdateCheck, String>>>,
     pub update_last_checked: Option<Instant>,
+    pub update_dl: UpdateDownload,
+    pub update_dl_rx: Option<mpsc::Receiver<update::DownloadEvent>>,
+
+    // Operator panels (keys, audit, memory CRUD, semantic forget)
+    pub ops: OpsState,
 }
 
 impl App {
@@ -302,6 +389,13 @@ impl App {
             update_interactive: false,
             update_rx: None,
             update_last_checked: None,
+            update_dl: UpdateDownload::Idle,
+            update_dl_rx: None,
+            ops: OpsState {
+                key_read: true,
+                mem_add_kind: "project_learning".to_string(),
+                ..Default::default()
+            },
         };
         app.refresh();
         app.check_updates(false);
@@ -433,6 +527,219 @@ impl App {
         }
     }
 
+    pub fn start_update_download(&mut self, is_msi: bool) {
+        if self.update_dl_rx.is_some() {
+            return;
+        }
+        let Some(info) = self.update_available().cloned() else {
+            return;
+        };
+        let (url, name, sha) = if is_msi {
+            (info.msi_url, info.msi_name.unwrap_or_else(|| "Mem0Setup.msi".into()), info.msi_sha256)
+        } else {
+            (
+                info.zip_url,
+                info.zip_name.unwrap_or_else(|| format!("Mem0Monitor-portable-{}-win64.zip", info.version)),
+                info.zip_sha256,
+            )
+        };
+        let Some(url) = url else {
+            self.update_dl = UpdateDownload::Failed("Release asset URL is missing.".to_string());
+            return;
+        };
+        self.update_dl = UpdateDownload::Downloading {
+            is_msi,
+            downloaded: 0,
+            total: if is_msi { info.msi_size } else { info.zip_size },
+        };
+        let (tx, rx) = mpsc::channel();
+        self.update_dl_rx = Some(rx);
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            update::download_asset(&url, &name, sha.as_deref(), is_msi, tx, ctx);
+        });
+    }
+
+    fn poll_update_download(&mut self) {
+        let mut events = Vec::new();
+        if let Some(rx) = self.update_dl_rx.as_ref() {
+            while let Ok(ev) = rx.try_recv() {
+                events.push(ev);
+            }
+        }
+        let mut done = false;
+        for ev in events {
+            match ev {
+                update::DownloadEvent::Progress { downloaded, total } => {
+                    let is_msi = matches!(self.update_dl, UpdateDownload::Downloading { is_msi: true, .. });
+                    self.update_dl = UpdateDownload::Downloading {
+                        is_msi,
+                        downloaded,
+                        total,
+                    };
+                }
+                update::DownloadEvent::Done { path, is_msi } => {
+                    done = true;
+                    let mut launched = false;
+                    if is_msi {
+                        match update::launch_msi(&path) {
+                            Ok(()) => {
+                                launched = true;
+                                self.toast_success("Installer launched", "Close Mem0 Monitor to complete upgrade.");
+                            }
+                            Err(err) => {
+                                self.toast_error("Installer launch failed", err);
+                            }
+                        }
+                    } else {
+                        self.toast_success("Download verified", format!("Saved to {}", path.display()));
+                    }
+                    self.update_dl = UpdateDownload::Ready { path, is_msi, launched };
+                }
+                update::DownloadEvent::Failed(err) => {
+                    done = true;
+                    self.update_dl = UpdateDownload::Failed(err);
+                }
+            }
+        }
+        if done {
+            self.update_dl_rx = None;
+        }
+    }
+
+    pub fn load_keys(&mut self) {
+        if self.ops.keys_rx.is_some() { return; }
+        self.ops.keys_loading = true;
+        self.ops.keys_error = None;
+        let cfg = self.cfg.clone();
+        let ctx = self.ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        self.ops.keys_rx = Some(rx);
+        std::thread::spawn(move || { let _ = tx.send(api::fetch_keys(&cfg)); ctx.request_repaint(); });
+    }
+
+    pub fn create_access_key(&mut self) {
+        if self.ops.key_action_rx.is_some() { return; }
+        let mut scopes = Vec::new();
+        if self.ops.key_read { scopes.push("read".to_string()); }
+        if self.ops.key_write { scopes.push("write".to_string()); }
+        if self.ops.key_delete { scopes.push("delete".to_string()); }
+        if self.ops.key_admin { scopes.push("admin".to_string()); }
+        let name = self.ops.key_name.trim().to_string();
+        if name.is_empty() || scopes.is_empty() {
+            self.toast_warning("Key details required", "Enter a name and select at least one scope.", None);
+            return;
+        }
+        let days = self.ops.key_days.trim().parse::<u64>().ok().filter(|&d| d >= 1 && d <= 3650);
+        let cfg = self.cfg.clone();
+        let user = self.ops.key_user.clone();
+        let app_id = self.ops.key_app.clone();
+        let ctx = self.ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        self.ops.key_action_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(api::create_key(&cfg, &name, &scopes, &user, &app_id, days).map(Some));
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn revoke_access_key(&mut self, key_id: String) {
+        if self.ops.key_action_rx.is_some() { return; }
+        let cfg = self.cfg.clone();
+        let ctx = self.ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        self.ops.key_action_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(api::revoke_key(&cfg, &key_id).map(|()| None));
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn load_audit(&mut self) {
+        if self.ops.audit_rx.is_some() { return; }
+        self.ops.audit_loading = true;
+        self.ops.audit_error = None;
+        let cfg = self.cfg.clone();
+        let ctx = self.ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        self.ops.audit_rx = Some(rx);
+        std::thread::spawn(move || { let _ = tx.send(api::fetch_audit(&cfg, 80)); ctx.request_repaint(); });
+    }
+
+    pub fn add_memory_now(&mut self) {
+        if self.ops.mem_op_rx.is_some() || self.ops.mem_add_text.trim().is_empty() { return; }
+        self.ops.mem_op_busy = true;
+        let (cfg, text, app_id, kind, ctx) = (self.cfg.clone(), self.ops.mem_add_text.clone(), self.ops.mem_add_app.clone(), self.ops.mem_add_kind.clone(), self.ctx.clone());
+        let (tx, rx) = mpsc::channel();
+        self.ops.mem_op_rx = Some(rx);
+        std::thread::spawn(move || { let _ = tx.send(api::add_memory(&cfg, &text, "rafly", &app_id, &kind).map(|s| format!("Memory saved ({s})."))); ctx.request_repaint(); });
+    }
+
+    pub fn save_memory_edit(&mut self, id: String, text: String) {
+        if self.ops.mem_op_rx.is_some() || text.trim().is_empty() { return; }
+        self.ops.mem_op_busy = true;
+        let (cfg, ctx) = (self.cfg.clone(), self.ctx.clone());
+        let (tx, rx) = mpsc::channel();
+        self.ops.mem_op_rx = Some(rx);
+        std::thread::spawn(move || { let _ = tx.send(api::update_memory(&cfg, &id, &text).map(|()| "Memory updated.".into())); ctx.request_repaint(); });
+    }
+
+    pub fn delete_memory_now(&mut self, id: String) {
+        if self.ops.mem_op_rx.is_some() { return; }
+        self.ops.mem_op_busy = true;
+        let (cfg, ctx) = (self.cfg.clone(), self.ctx.clone());
+        let (tx, rx) = mpsc::channel();
+        self.ops.mem_op_rx = Some(rx);
+        std::thread::spawn(move || { let _ = tx.send(api::delete_memory(&cfg, &id).map(|()| "Memory deleted.".into())); ctx.request_repaint(); });
+    }
+
+    pub fn search_memories_semantic(&mut self) {
+        if self.ops.mem_sem_rx.is_some() || self.ops.mem_sem_query.trim().is_empty() { return; }
+        self.ops.mem_sem_busy = true;
+        let (cfg, q, app_id, ctx) = (self.cfg.clone(), self.ops.mem_sem_query.clone(), self.mem_app.clone(), self.ctx.clone());
+        let (tx, rx) = mpsc::channel();
+        self.ops.mem_sem_rx = Some(rx);
+        std::thread::spawn(move || { let _ = tx.send(api::search_memories_live(&cfg, &q, &app_id)); ctx.request_repaint(); });
+    }
+
+    pub fn ensure_memory_detail(&mut self, id: &str) {
+        if self.ops.mem_detail_for.as_deref() == Some(id) { return; }
+        self.ops.mem_detail_for = Some(id.to_string());
+        self.ops.mem_history.clear();
+        self.ops.mem_relations.clear();
+        let (cfg, mid, ctx) = (self.cfg.clone(), id.to_string(), self.ctx.clone());
+        let (tx, rx) = mpsc::channel();
+        self.ops.mem_detail_rx = Some(rx);
+        std::thread::spawn(move || {
+            let h = api::fetch_memory_history(&cfg, &mid).unwrap_or_default();
+            let r = api::fetch_memory_relations(&cfg, &mid).unwrap_or_default();
+            let _ = tx.send((mid, h, r));
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn run_forget_preview(&mut self) {
+        if self.ops.forget_preview_rx.is_some() || self.ops.forget_query.trim().is_empty() { return; }
+        self.ops.forget_busy = true;
+        self.ops.forget_confirm = false;
+        let (cfg, q, app_id, ctx) = (self.cfg.clone(), self.ops.forget_query.clone(), self.ops.forget_app.clone(), self.ctx.clone());
+        let (tx, rx) = mpsc::channel();
+        self.ops.forget_preview_rx = Some(rx);
+        std::thread::spawn(move || { let _ = tx.send(api::forget_preview(&cfg, &q, &app_id)); ctx.request_repaint(); });
+    }
+
+    pub fn run_forget_execute(&mut self) {
+        if self.ops.forget_exec_rx.is_some() || !self.ops.forget_confirm { return; }
+        let Some(p) = self.ops.forget_preview.as_ref() else { return; };
+        let ids: Vec<String> = self.ops.forget_selected.iter().cloned().collect();
+        if ids.is_empty() { return; }
+        self.ops.forget_busy = true;
+        let (cfg, token, ctx) = (self.cfg.clone(), p.token.clone(), self.ctx.clone());
+        let (tx, rx) = mpsc::channel();
+        self.ops.forget_exec_rx = Some(rx);
+        std::thread::spawn(move || { let _ = tx.send(api::forget_execute(&cfg, &token, &ids)); ctx.request_repaint(); });
+    }
+
     fn tick_theme(&mut self) {
         if let Some(anim) = self.theme_anim.take() {
             let t = anim.start.elapsed().as_secs_f32() / 0.42;
@@ -508,6 +815,8 @@ impl App {
             Tab::Settings => {
                 self.draft = self.cfg.clone();
                 self.draft_refresh = self.cfg.refresh_secs.to_string();
+                self.load_keys();
+                self.load_audit();
             }
             Tab::Memories => self.mem_page = 0,
             Tab::Requests => self.req_page = 0,
@@ -967,6 +1276,102 @@ impl App {
                 self.snap.errors =
                     vec!["Refresh worker stopped unexpectedly. Press R to retry.".to_string()];
                 self.handle_fetch_errors();
+            }
+        }
+    }
+
+    fn poll_ops(&mut self) {
+        if let Some(res) = self.ops.keys_rx.as_ref().and_then(|r| r.try_recv().ok()) {
+            self.ops.keys_rx = None;
+            self.ops.keys_loading = false;
+            match res {
+                Ok(list) => self.ops.keys = list,
+                Err(e) => self.ops.keys_error = Some(e),
+            }
+        }
+        if let Some(res) = self.ops.key_action_rx.as_ref().and_then(|r| r.try_recv().ok()) {
+            self.ops.key_action_rx = None;
+            match res {
+                Ok(Some(created)) => {
+                    self.ops.created_key = Some(created);
+                    self.ops.key_name.clear();
+                    self.toast_success("Access key created", "Copy the token now; it is only shown once.");
+                    self.load_keys();
+                    self.load_audit();
+                }
+                Ok(None) => {
+                    self.toast_success("Access key revoked", "The key can no longer authenticate.");
+                    self.load_keys();
+                    self.load_audit();
+                }
+                Err(e) => self.toast_error("Key action failed", e),
+            }
+        }
+        if let Some(res) = self.ops.audit_rx.as_ref().and_then(|r| r.try_recv().ok()) {
+            self.ops.audit_rx = None;
+            self.ops.audit_loading = false;
+            match res {
+                Ok(page) => {
+                    self.ops.audit = page.results;
+                    self.ops.audit_total = page.total;
+                }
+                Err(e) => self.ops.audit_error = Some(e),
+            }
+        }
+        if let Some(res) = self.ops.mem_op_rx.as_ref().and_then(|r| r.try_recv().ok()) {
+            self.ops.mem_op_rx = None;
+            self.ops.mem_op_busy = false;
+            match res {
+                Ok(msg) => {
+                    self.toast_success("Memory updated", msg);
+                    self.ops.mem_add_text.clear();
+                    self.ops.mem_add_open = false;
+                    self.ops.mem_edit_id = None;
+                    self.ops.mem_delete_confirm = None;
+                    self.force_refresh();
+                }
+                Err(e) => self.toast_error("Memory operation failed", e),
+            }
+        }
+        if let Some(res) = self.ops.mem_sem_rx.as_ref().and_then(|r| r.try_recv().ok()) {
+            self.ops.mem_sem_rx = None;
+            self.ops.mem_sem_busy = false;
+            match res {
+                Ok(list) => self.ops.mem_sem_results = Some(list),
+                Err(e) => self.toast_error("Semantic search failed", e),
+            }
+        }
+        if let Some((mid, h, r)) = self.ops.mem_detail_rx.as_ref().and_then(|r| r.try_recv().ok()) {
+            self.ops.mem_detail_rx = None;
+            if self.selected_memory.as_deref() == Some(mid.as_str()) {
+                self.ops.mem_history = h;
+                self.ops.mem_relations = r;
+            }
+        }
+        if let Some(res) = self.ops.forget_preview_rx.as_ref().and_then(|r| r.try_recv().ok()) {
+            self.ops.forget_preview_rx = None;
+            self.ops.forget_busy = false;
+            match res {
+                Ok(prev) => {
+                    self.ops.forget_selected = prev.candidates.iter().map(|c| c.id.clone()).collect();
+                    self.ops.forget_preview = Some(prev);
+                }
+                Err(e) => self.toast_error("Forget preview failed", e),
+            }
+        }
+        if let Some(res) = self.ops.forget_exec_rx.as_ref().and_then(|r| r.try_recv().ok()) {
+            self.ops.forget_exec_rx = None;
+            self.ops.forget_busy = false;
+            match res {
+                Ok(n) => {
+                    self.toast_success("Semantic forget complete", format!("Deleted {n} memor(ies)."));
+                    self.ops.forget_preview = None;
+                    self.ops.forget_selected.clear();
+                    self.ops.forget_confirm = false;
+                    self.ops.forget_open = false;
+                    self.force_refresh();
+                }
+                Err(e) => self.toast_error("Semantic forget failed", e),
             }
         }
     }
@@ -1694,40 +2099,133 @@ impl App {
                                 });
                         });
                 }
-                ui.add_space(14.0);
+                ui.add_space(12.0);
+                // Native download progress / result panel.
+                let mut dl_msi = false;
+                let mut dl_zip = false;
+                let mut close_later = false;
+                let mut launch_ready: Option<std::path::PathBuf> = None;
+                let mut reveal_ready: Option<std::path::PathBuf> = None;
+                let mut close_app = false;
+                let is_busy = matches!(self.update_dl, UpdateDownload::Downloading { .. });
+                match &self.update_dl {
+                    UpdateDownload::Idle => {}
+                    UpdateDownload::Downloading { is_msi, downloaded, total } => {
+                        let mb_done = *downloaded as f64 / (1024.0 * 1024.0);
+                        let label = match total {
+                            Some(t) if *t > 0 => {
+                                let pct = (*downloaded as f64 / *t as f64 * 100.0).clamp(0.0, 100.0);
+                                let mb_tot = *t as f64 / (1024.0 * 1024.0);
+                                format!("Downloading {} ... {mb_done:.2} / {mb_tot:.2} MB ({pct:.0}%)", if *is_msi { "MSI" } else { "ZIP" })
+                            }
+                            _ => format!("Downloading {} ... {mb_done:.2} MB", if *is_msi { "MSI" } else { "ZIP" }),
+                        };
+                        ui.label(mono(label, 8.6, col_accent()));
+                        ui.add_space(4.0);
+                        let frac = total
+                            .filter(|&t| t > 0)
+                            .map(|t| (*downloaded as f32 / t as f32).clamp(0.0, 1.0))
+                            .unwrap_or(0.5);
+                        ui.add(egui::ProgressBar::new(frac).fill(col_accent()).desired_height(6.0));
+                        ui.add_space(8.0);
+                    }
+                    UpdateDownload::Ready { path, is_msi, launched } => {
+                        ui.label(mono(
+                            if *is_msi && *launched {
+                                format!("VERIFIED & LAUNCHED: {}", path.display())
+                            } else {
+                                format!("DOWNLOADED & VERIFIED: {}", path.display())
+                            },
+                            8.4,
+                            col_mint(),
+                        ));
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if *is_msi {
+                                if primary_button(ui, "CLOSE TO FINISH").clicked() {
+                                    close_app = true;
+                                }
+                                if crate::views::ghost_button(ui, "RELAUNCH MSI", false).clicked() {
+                                    launch_ready = Some(path.clone());
+                                }
+                            } else if primary_button(ui, "OPEN FOLDER").clicked() {
+                                reveal_ready = Some(path.clone());
+                            }
+                        });
+                        ui.add_space(8.0);
+                    }
+                    UpdateDownload::Failed(err) => {
+                        ui.add(egui::Label::new(mono(format!("Download failed: {err}"), 8.4, col_red())).wrap());
+                        ui.add_space(6.0);
+                    }
+                }
+                ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    let has_msi = info.msi_url.as_deref().is_some();
-                    if has_msi {
-                        if primary_button(ui, "DOWNLOAD MSI").clicked() {
-                            action_url =
-                                info.msi_url.clone().or_else(|| Some(info.html_url.clone()));
+                    if info.msi_url.is_some() {
+                        if ui
+                            .add_enabled(!is_busy, |ui: &mut Ui| {
+                                primary_button(ui, if is_busy { "DOWNLOADING..." } else { "INSTALL UPDATE" })
+                            })
+                            .clicked()
+                        {
+                            dl_msi = true;
                         }
                     } else if primary_button(ui, "OPEN RELEASE PAGE").clicked() {
                         action_url = Some(info.html_url.clone());
                     }
-                    if info.msi_url.is_some() {
-                        if crate::views::ghost_button(ui, "PORTABLE ZIP", false).clicked() {
-                            action_url =
-                                info.zip_url.clone().or_else(|| Some(info.html_url.clone()));
+                    if info.zip_url.is_some() {
+                        if ui
+                            .add_enabled(!is_busy, |ui: &mut Ui| {
+                                crate::views::ghost_button(ui, "DOWNLOAD ZIP", false)
+                            })
+                            .clicked()
+                        {
+                            dl_zip = true;
                         }
-                        if crate::views::ghost_button(ui, "RELEASE PAGE", false).clicked() {
+                    }
+                    if matches!(self.update_dl, UpdateDownload::Failed(_)) {
+                        if crate::views::ghost_button(ui, "BROWSER", false).clicked() {
                             action_url = Some(info.html_url.clone());
                         }
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if crate::views::ghost_button(ui, "NOT NOW", false).clicked() {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if crate::views::ghost_button(ui, "SKIP", false).clicked() {
                             dismiss = true;
+                        }
+                        if crate::views::ghost_button(ui, "LATER", false).clicked() {
+                            close_later = true;
                         }
                     });
                 });
+                if dl_msi {
+                    self.start_update_download(true);
+                }
+                if dl_zip {
+                    self.start_update_download(false);
+                }
+                if let Some(p) = launch_ready {
+                    let _ = update::launch_msi(&p);
+                }
+                if let Some(p) = reveal_ready {
+                    update::reveal_file(&p);
+                }
+                if close_app {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                if close_later {
+                    self.update_popup = false;
+                }
             });
         if let Some(url) = action_url {
             if update::is_web_url(&url) {
                 ctx.open_url(egui::OpenUrl::new_tab(url));
             }
         }
-        if dismiss || modal.should_close() {
+        if dismiss {
             self.dismiss_update();
+        } else if modal.should_close() && !matches!(self.update_dl, UpdateDownload::Downloading { .. }) {
+            self.update_popup = false;
         }
     }
 }
@@ -1806,7 +2304,9 @@ impl eframe::App for App {
         self.poll_dreaming();
         self.poll_context();
         self.poll_ping();
+        self.poll_ops();
         self.poll_update();
+        self.poll_update_download();
         self.keys(&ctx);
         self.auto_refresh_tick();
 

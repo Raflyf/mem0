@@ -55,16 +55,16 @@ There is no Electron, browser runtime or cloud dependency on the desktop side: `
 
 - **Six focused views**
   - **Overview `1`** - live connection/latency, 14-day write activity chart with per-day hover counts, latest captures, gateway signal panel, InstaBox VPS telemetry and ingest mix by agent.
-  - **Memories `2`** - searchable ledger with user/agent/app/kind filters and sort modes; click a record to open the inspector with metadata JSON and copy actions.
+  - **Memories `2`** - searchable ledger with user/agent/app/kind filters, sort modes, **+ ADD**, live **SEMANTIC** search, two-step **FORGET...** confirmation, and an inspector drawer with **EDIT**, two-click **DELETE**, metadata JSON, live **HISTORY**, **RELATIONS** and copy actions.
   - **Requests `3`** - request trace with method/status filters, log-scale latency bars, and a click-through inspector with timestamp, auth type, latency rank and path/id copy actions.
   - **Graph `4`** - interactive force-directed memory graph (`GRAPH` / `ENTITIES` mode switch) with implicit/explicit/declined/superseded controls, pan/zoom/node dragging, kind/app/text filters, neighbor focus dimming and inline node inspector; switch to **ENTITIES** for the sortable facet index and linked records.
   - **Intel `5`** - gateway intelligence panel: static/dynamic profile, org memory policy editor and scope context, dreaming worker console (dry-run & manual run), pending review queue with approve/decline, relation suggestions and indexed documents.
-  - **Settings `6`** - validated settings form for gateway URL, API key, optional InstaBox VPS telemetry and refresh behaviour, plus the live Appearance theme picker and Updates card with **CHECK FOR UPDATES**.
+  - **Settings `6`** - validated settings form for gateway URL, API key, optional InstaBox VPS telemetry and refresh behaviour, plus the live Appearance theme picker, Updates card with **CHECK FOR UPDATES**, **Access Keys** (`m0k_...` scoped key creation/revocation) and **Audit Log**.
 - **First-run flow** - with no saved gateway URL, the app opens on Settings and focuses the Gateway URL field. Saving validates URL scheme and required fields inline before reconnecting.
 - **Clipboard and keyboard** - `Ctrl+V` pastes into any text field (via the native `arboard` clipboard backend), `Enter` saves from a field, `1`-`6` switch views, `Ctrl+F` or `/` focuses memory search, `R` or `F5` refreshes and `Esc` closes the top inspector.
 - **Clean feedback** - typed toast notifications (success / info / warning / error) with slide-and-fade motion and optional actions such as **OPEN SETTINGS** or **RETRY**; copy buttons confirm with a toast; gateway errors map to actionable banners instead of silent failures.
 - **Six live themes** - Graphite Sage (calm carbon/sage default), AMOLED Noir (true black), Acrylic Glass (real Windows acrylic blur with custom tint presets and hex input), Sakura Blossom (dark plum with drifting petals), Midnight Sapphire (deep navy with twinkling stars and occasional shooting stars) and Cafe Ember (warm espresso with rising embers). Switching themes eases colours over 0.4 s; ambient motion can be turned off and pauses when the window is hidden.
-- **In-app updates** - a silent GitHub Releases check runs on launch; when a newer version exists, a native modal opens with release notes and MSI, portable ZIP and release-page buttons. Dismissing remembers the version so the popup only appears again for a newer release or a manual check. `--check-update` exposes the same check as JSON.
+- **Native in-app updates** - a silent GitHub Releases check runs on launch; when a newer version exists, a native modal opens with release notes, streams the MSI or portable ZIP directly inside the app with a progress bar, verifies the asset SHA-256 digest when published, restricts downloads to HTTPS GitHub hosts, and launches the MSI installer natively (`msiexec /i`) or reveals the ZIP in Explorer (with browser fallback only on error). **LATER** snoozes until next launch; **SKIP** remembers the version. `--check-update` exposes the same check as JSON.
 - **Smooth, light UI** - eased hover/active transitions on navigation, buttons, switches, chips and theme tiles; a single snapshot worker overlaps gateway and VPS requests and pauses polling while the window is hidden; repaints scale down to a calm 320 ms when nothing is animating. The three-eye Mem0 mark, multi-resolution `.ico` and Windows version resource come from `desktop/build.rs`.
 
 ### Branded installer and releases
@@ -97,7 +97,7 @@ Linux VPS
 ├── deploy/                     Docker Compose stack, Dockerfile, systemd unit, env template
 ├── desktop/                    Native Rust/egui monitor (Windows x64 primary target)
 │   ├── build.rs                Embeds the branded .ico + VERSIONINFO into the EXE
-│   ├── Cargo.toml              mem0-monitor 0.1.4 (eframe 0.38, clipboard + links features)
+│   ├── Cargo.toml              mem0-monitor 0.1.5 (eframe 0.38, clipboard + links features)
 │   └── src/                    api, ambient, config, graph, model, theme, update, widgets, app, views/
 ├── gateway/                    Compatibility gateway (server.py), mem0_ext/, tests/, LLM proxy, env template
 ├── packaging/
