@@ -11,16 +11,63 @@ pub enum Conn {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
+pub struct ReadModelHealth {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub has_error: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct StorageHealth {
+    #[serde(default)]
+    pub extension_backend: Option<String>,
+    #[serde(default)]
+    pub database: bool,
+    #[serde(default)]
+    pub has_error: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct DreamingStatus {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub running: bool,
+    #[serde(default)]
+    pub interval_seconds: f64,
+    #[serde(default)]
+    pub runs: u64,
+    #[serde(default)]
+    pub last_run: Option<String>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub max_reviews_per_cycle: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
 pub struct Health {
     #[serde(default)]
-    #[allow(dead_code)]
     pub status: String,
     #[serde(default)]
     pub backend: Option<String>,
     #[serde(default)]
     pub version: Option<String>,
     #[serde(default)]
+    pub extensions_version: Option<String>,
+    #[serde(default)]
     pub upstream: Option<bool>,
+    #[serde(default)]
+    pub features: Vec<String>,
+    #[serde(default)]
+    pub read_model: Option<ReadModelHealth>,
+    #[serde(default)]
+    pub storage: Option<StorageHealth>,
+    #[serde(default)]
+    pub dreaming: Option<DreamingStatus>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -57,6 +104,16 @@ pub struct Stats {
     pub version: Option<String>,
     #[serde(default)]
     pub backend: Option<String>,
+    #[serde(default)]
+    pub documents: Option<u64>,
+    #[serde(default)]
+    pub chunks: Option<u64>,
+    #[serde(default)]
+    pub relations: Option<u64>,
+    #[serde(default)]
+    pub review_pending: Option<u64>,
+    #[serde(default)]
+    pub superseded: Option<u64>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -174,6 +231,9 @@ pub struct Snapshot {
     pub errors: Vec<String>,
     pub fetched_at: Option<DateTime<Local>>,
     pub latency_ms: u128,
+    pub gateway_latency_ms: u128,
+    pub memories_truncated: bool,
+    pub entities_truncated: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -331,6 +391,110 @@ pub struct ReviewPage {
     pub total: u64,
 }
 
+// ---------------------------------------------------------------------------
+// Memory graph (gateway /v1/graph/): nodes are memories, edges are explicit
+// relations or implicit links (similar/session/file/project).
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct GraphNode {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub app_id: Option<String>,
+    #[serde(default)]
+    pub user_id: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub superseded: bool,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub project_id: Option<String>,
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub degree: u32,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct GraphEdge {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub target: String,
+    #[serde(default)]
+    pub relation: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub confidence: f64,
+    #[serde(default)]
+    pub implicit: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct GraphResponse {
+    #[serde(default)]
+    pub nodes: Vec<GraphNode>,
+    #[serde(default)]
+    pub edges: Vec<GraphEdge>,
+    #[serde(default)]
+    pub node_count: u64,
+    #[serde(default)]
+    pub edge_count: u64,
+    #[serde(default)]
+    pub implicit_edges: u64,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default)]
+    pub hidden_nodes: u64,
+}
+
+/// Graph payload plus the deterministic force-directed layout computed off the
+/// UI thread (world coordinates are normalized to roughly [-1, 1]).
+#[derive(Clone, Debug, Default)]
+pub struct GraphData {
+    pub resp: GraphResponse,
+    pub pos: Vec<(f32, f32)>,
+    pub fetched_at: Option<DateTime<Local>>,
+    pub error: Option<String>,
+}
+
+impl GraphData {
+    pub fn is_empty(&self) -> bool {
+        self.resp.nodes.is_empty()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct GraphParams {
+    pub limit: u32,
+    pub include_implicit: bool,
+    pub include_declined: bool,
+    pub include_superseded: bool,
+}
+
+impl Default for GraphParams {
+    fn default() -> Self {
+        Self {
+            limit: 300,
+            include_implicit: true,
+            include_declined: false,
+            include_superseded: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct IntelSnapshot {
     pub profile: Option<ProfileResponse>,
@@ -341,6 +505,7 @@ pub struct IntelSnapshot {
     pub relations_total: u64,
     pub review: Vec<ReviewItem>,
     pub review_total: u64,
+    pub dreaming: Option<DreamingStatus>,
     pub errors: Vec<String>,
     pub fetched_at: Option<DateTime<Local>>,
 }
@@ -352,6 +517,7 @@ impl IntelSnapshot {
             && self.documents.is_empty()
             && self.relations.is_empty()
             && self.review.is_empty()
+            && self.dreaming.is_none()
     }
 }
 

@@ -87,6 +87,12 @@ impl Config {
             if let Ok(cfg) = serde_json::from_str::<Config>(&raw) {
                 return cfg;
             }
+            // Preserve unreadable config before defaults can overwrite it on save.
+            let backup = path.with_file_name(format!(
+                "config.json.corrupt.{}",
+                chrono::Local::now().format("%Y%m%d%H%M%S")
+            ));
+            let _ = std::fs::rename(&path, backup);
         }
         let mut cfg = Config::default();
         if let Ok(v) = std::env::var("MEM0_MONITOR_URL") {
@@ -103,9 +109,12 @@ impl Config {
         std::fs::create_dir_all(&dir)
             .map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
         let path = dir.join("config.json");
+        let tmp = dir.join("config.json.tmp");
         let raw = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(&path, raw)
-            .map_err(|e| format!("Could not write {}: {e}", path.display()))?;
+        std::fs::write(&tmp, raw)
+            .map_err(|e| format!("Could not write {}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, &path)
+            .map_err(|e| format!("Could not finalize {}: {e}", path.display()))?;
         Ok(path)
     }
 

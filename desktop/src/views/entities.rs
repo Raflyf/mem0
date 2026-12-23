@@ -1,4 +1,5 @@
 use super::*;
+use crate::app::GraphMode;
 use crate::model::*;
 use crate::widgets;
 use eframe::egui::{
@@ -8,6 +9,13 @@ use eframe::egui::{
 const PAGE_SIZE: usize = 30;
 
 pub fn entities(app: &mut App, ui: &mut Ui) {
+    match app.graph_mode {
+        GraphMode::Graph => super::graph::graph_view(app, ui),
+        GraphMode::Entities => entities_index(app, ui),
+    }
+}
+
+fn entities_index(app: &mut App, ui: &mut Ui) {
     page(ui, "entities_scroll", |ui| {
         let kinds: Vec<String> = {
             let mut k: Vec<String> = app
@@ -26,6 +34,7 @@ pub fn entities(app: &mut App, ui: &mut Ui) {
             kinds.len()
         );
         masthead(ui, "GRAPH  /  ENTITIES", "Entity index", &right);
+        super::graph::graph_mode_switch(app, ui);
 
         // kind distribution band
         let mut counts: Vec<(String, usize)> = kinds
@@ -142,9 +151,13 @@ pub fn entities(app: &mut App, ui: &mut Ui) {
                     "Entities are facets stored alongside memories.",
                 );
             } else {
-                let mut clicked: Option<String> = None;
+                let mut clicked: Option<(String, String)> = None;
                 for e in &items[start..end] {
-                    let selected = app.selected_entity.as_deref() == Some(e.id.as_str());
+                    let e_kind = e.kind.clone().unwrap_or_else(|| "node".into());
+                    let selected = app
+                        .selected_entity
+                        .as_ref()
+                        .is_some_and(|(k, id)| k == &e_kind && id == &e.id);
                     let resp = widgets::entity_row(ui, e, max_count);
                     if selected {
                         ui.painter().rect_stroke(
@@ -155,11 +168,11 @@ pub fn entities(app: &mut App, ui: &mut Ui) {
                         );
                     }
                     if resp.clicked() {
-                        clicked = Some(e.id.clone());
+                        clicked = Some((e_kind, e.id.clone()));
                     }
                 }
-                if let Some(id) = clicked {
-                    app.selected_entity = Some(id);
+                if let Some(key) = clicked {
+                    app.selected_entity = Some(key);
                     app.selected_memory = None;
                     app.selected_request = None;
                 }
@@ -176,7 +189,12 @@ pub fn entity_drawer(app: &mut App, ui: &mut Ui) {
     let Some(e) = app
         .selected_entity
         .as_ref()
-        .and_then(|id| app.snap.entities.iter().find(|e| &e.id == id))
+        .and_then(|(k, id)| {
+            app.snap
+                .entities
+                .iter()
+                .find(|e| e.id == *id && e.kind.as_deref().unwrap_or("node") == k.as_str())
+        })
         .cloned()
     else {
         return;

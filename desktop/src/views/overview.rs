@@ -81,8 +81,35 @@ pub fn overview(app: &mut App, ui: &mut Ui) {
         }
 
         // ---------- stat tiles ----------
-        let gap = 10.0;
-        let w = ((ui.available_width() - gap * 3.0) / 4.0).max(120.0);
+        if app.snap.memories_truncated || app.snap.entities_truncated {
+            let mut parts = Vec::new();
+            if app.snap.memories_truncated {
+                parts.push(format!(
+                    "Loaded {} of {} memories (cap reached)",
+                    app.snap.memories.len(),
+                    fmt_count(app.snap.memories_total)
+                ));
+            }
+            if app.snap.entities_truncated {
+                parts.push(format!(
+                    "Loaded {} entities (cap reached)",
+                    app.snap.entities.len()
+                ));
+            }
+            Frame::new()
+                .fill(tint(col_gold(), 14))
+                .stroke(Stroke::new(1.0, tint(col_gold(), 85)))
+                .corner_radius(CornerRadius::same(5))
+                .inner_margin(egui::Margin::symmetric(12, 6))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(mono(parts.join("  /  "), 8.2, col_gold()));
+                });
+            ui.add_space(4.0);
+        }
+
+        let gap = 8.0;
+        let w = ((ui.available_width() - gap * 3.0) / 4.0).max(96.0);
         let req_stats = request_stats(&app.snap.requests);
         let today_writes = writes_since(&app.snap.memories, 1);
         let week_writes = writes_since(&app.snap.memories, 7);
@@ -571,12 +598,17 @@ fn signal_card(app: &App, ui: &mut Ui, stats: &ReqStats) {
             mono_id(8.0),
             col_dim(),
         );
+        let gw_rtt = if app.snap.gateway_latency_ms > 0 {
+            app.snap.gateway_latency_ms
+        } else {
+            app.snap.latency_ms
+        };
         p.text(
             Pos2::new(band.right() - 10.0, band.center().y),
             Align2::RIGHT_CENTER,
-            format!("{} ms", app.snap.latency_ms),
+            format!("{gw_rtt} ms"),
             mono_id(11.4),
-            if app.snap.latency_ms < 400 {
+            if gw_rtt < 400 {
                 col_text()
             } else {
                 col_gold()
@@ -635,6 +667,17 @@ fn signal_card(app: &App, ui: &mut Ui, stats: &ReqStats) {
             })
             .unwrap_or_else(|| "-".into());
         kv_row(ui, "Embedder", &truncate(&emb, 28));
+        if let Some(s) = &app.snap.stats {
+            if let (Some(docs), Some(chunks)) = (s.documents, s.chunks) {
+                kv_row(ui, "Docs / Chunks", &format!("{docs} / {chunks}"));
+            }
+            if let (Some(rels), Some(rev)) = (s.relations, s.review_pending) {
+                kv_row(ui, "Rel / Review", &format!("{rels} / {rev}"));
+            }
+            if let Some(sup) = s.superseded {
+                kv_row(ui, "Superseded", &sup.to_string());
+            }
+        }
         kv_row(
             ui,
             "Collection",
@@ -700,7 +743,8 @@ fn vps_card(app: &App, ui: &mut Ui) {
         match (&app.snap.vps, &app.snap.vps_error) {
             (Some(v), _) => {
                 let state = v.state.clone().unwrap_or_else(|| "unknown".into());
-                let running = state.eq_ignore_ascii_case("running");
+                let running = state.eq_ignore_ascii_case("running")
+                    || state.eq_ignore_ascii_case("started");
                 let sy = (w * 0.24).clamp(44.0, 62.0);
                 let (band, _) = ui.allocate_exact_size(Vec2::new(w, sy), Sense::hover());
                 let p = ui.painter_at(band);
@@ -709,7 +753,7 @@ fn vps_card(app: &App, ui: &mut Ui) {
                 let cy = band.center().y;
                 let radius = (sy * 0.34).clamp(17.0, 23.0);
                 p.circle_stroke(Pos2::new(cx, cy), radius, Stroke::new(2.4, col_rule_soft()));
-                let frac = if running { 0.72 } else { 0.18 };
+                let frac = if running { 1.0 } else { 0.25 };
                 draw_arc(
                     &p,
                     Pos2::new(cx, cy),

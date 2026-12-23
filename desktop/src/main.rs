@@ -4,6 +4,7 @@ mod ambient;
 mod api;
 mod app;
 mod config;
+mod graph;
 mod model;
 mod theme;
 mod update;

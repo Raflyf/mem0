@@ -1,6 +1,5 @@
 param(
-  [string]$Version = "",
-  [string]$Configuration = "release"
+  [string]$Version = ""
 )
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
@@ -12,8 +11,11 @@ if (-not $Version) {
   if (-not $m.Success) { throw "Could not read version from desktop/Cargo.toml" }
   $Version = $m.Groups[1].Value
 }
+if ($Version -notmatch '^\d+\.\d+\.\d+$') {
+  throw "MSI version must be strict numeric X.Y.Z, got '$Version'"
+}
 
-Write-Host "Building mem0-monitor $Version ($Configuration)..."
+Write-Host "Building mem0-monitor $Version (release)..."
 cargo build --release --locked --manifest-path desktop/Cargo.toml
 if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
 
@@ -35,6 +37,7 @@ if (-not $wix) {
 
 New-Item -ItemType Directory -Force -Path dist | Out-Null
 wix extension add -g WixToolset.UI.wixext/5.0.2
+if ($LASTEXITCODE -ne 0) { throw "wix extension add failed" }
 wix build packaging/wix/Mem0Monitor.wxs `
   -arch x64 `
   -ext WixToolset.UI.wixext `

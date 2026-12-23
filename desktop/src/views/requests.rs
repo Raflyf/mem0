@@ -37,8 +37,8 @@ pub fn requests(app: &mut App, ui: &mut Ui) {
         let errs = all.iter().filter(|r| r.status_code >= 400).count();
         let slow = lats.last().copied().unwrap_or(0.0);
 
-        let gap = 10.0;
-        let w = ((ui.available_width() - gap * 4.0) / 5.0).max(100.0);
+        let gap = 8.0;
+        let w = ((ui.available_width() - gap * 4.0) / 5.0).max(76.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
             metric(ui, w, "CALLS LOADED", &total.to_string(), col_cyan());

@@ -217,12 +217,13 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
                     card().show(ui, |ui| {
                         section_head(ui, "E", "KEYBOARD", "SHORTCUTS");
                         ui.add_space(4.0);
-                        shortcut_row(ui, "1 ... 5", "Switch view");
+                        shortcut_row(ui, "1 ... 6", "Switch view");
+                        shortcut_row(ui, "Ctrl+F", "Search memories");
                         shortcut_row(ui, "/", "Find in memories");
-                        shortcut_row(ui, "R", "Refresh now");
+                        shortcut_row(ui, "R / F5", "Refresh now");
                         shortcut_row(ui, "Ctrl+V", "Paste in fields");
                         shortcut_row(ui, "Enter", "Save from a field");
-                        shortcut_row(ui, "ESC", "Close inspector");
+                        shortcut_row(ui, "ESC", "Close top inspector");
                         ui.add_space(6.0);
                         hairline(ui);
                         ui.add_space(8.0);
@@ -239,31 +240,28 @@ pub fn settings(app: &mut App, ui: &mut Ui) {
                     card().show(ui, |ui| {
                         section_head(ui, "F", "APPLY", "COMMIT");
                         ui.add_space(6.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                             if primary_button(ui, "SAVE & RECONNECT").clicked() {
                                 submit = true;
                             }
                             if ghost_button(ui, "RELOAD", false).clicked() {
                                 app.draft = app.cfg.clone();
                                 app.draft_refresh = app.cfg.refresh_secs.to_string();
+                                app.accent_input = app.cfg.accent_hex.clone();
                                 app.toast_info(
                                     "Draft reloaded",
                                     "The form matches the saved configuration again.",
                                 );
                             }
-                            if ghost_button(ui, "TEST NOW", false).clicked() {
-                                if app.loading {
-                                    app.toast_info(
-                                        "Refresh already running",
-                                        "Give the current request a moment to finish.",
-                                    );
-                                } else {
-                                    app.refresh();
-                                    app.toast_info(
-                                        "Refreshing now",
-                                        "Pulling a fresh snapshot from the gateway.",
-                                    );
-                                }
+                            let test_label = if app.ping_pending { "TESTING..." } else { "TEST NOW" };
+                            if ui
+                                .add_enabled(!app.ping_pending, |ui: &mut Ui| {
+                                    ghost_button(ui, test_label, app.ping_pending)
+                                })
+                                .clicked()
+                            {
+                                app.ping_now();
                             }
                         });
                         let dirty = is_dirty(app);
@@ -652,10 +650,11 @@ fn theme_tile(
 
     // Label row.
     let label_y = rect.bottom() - 14.0;
+    let label_room = (r.width() - 32.0).max(40.0);
     p.text(
         Pos2::new(r.left() + 10.0, label_y),
         Align2::LEFT_CENTER,
-        theme.label(),
+        truncate(theme.label(), fit_chars(label_room, 10.0)),
         disp(10.0, pal.text),
         pal.text,
     );

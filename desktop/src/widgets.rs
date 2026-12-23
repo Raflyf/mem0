@@ -538,7 +538,7 @@ pub fn activity_chart(ui: &mut Ui, snap: &Snapshot, width: f32, height: f32) {
             let col = if is_hover {
                 col_accent()
             } else if i == 13 {
-                Color32::from_rgb(176, 209, 93)
+                lerp_color(col_accent_dim(), col_accent(), 0.65)
             } else {
                 col_accent_dim()
             };

@@ -6,6 +6,7 @@ use eframe::egui::{
 };
 
 pub mod entities;
+pub mod graph;
 pub mod intel;
 pub mod memories;
 pub mod overview;
@@ -209,21 +210,27 @@ pub fn ghost_button(ui: &mut Ui, label: &str, active: bool) -> Response {
         .painter()
         .layout_no_wrap(label.to_string(), mono_id(9.2), Color32::PLACEHOLDER);
     let size = Vec2::new(galley.size().x + 20.0, 28.0);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let enabled = ui.is_enabled();
+    let (rect, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
     let p = ui.painter_at(rect);
-    let hover_t = anim_bool(ui.ctx(), resp.id.with("hover"), resp.hovered(), 0.13);
+    let hover_t = anim_bool(ui.ctx(), resp.id.with("hover"), enabled && resp.hovered(), 0.13);
     let active_t = anim_bool(ui.ctx(), resp.id.with("active"), active, 0.18);
     let base = lerp_color(col_card(), col_card_hi(), hover_t);
-    p.rect_filled(
-        rect,
-        CornerRadius::same(5),
-        lerp_color(base, col_accent(), active_t),
-    );
-    let stroke = lerp_color(
-        lerp_color(col_rule(), col_accent_dim(), hover_t),
-        col_accent(),
-        active_t,
-    );
+    let fill = if enabled {
+        lerp_color(base, col_accent(), active_t)
+    } else {
+        tint(col_card(), 120)
+    };
+    p.rect_filled(rect, CornerRadius::same(5), fill);
+    let stroke = if enabled {
+        lerp_color(
+            lerp_color(col_rule(), col_accent_dim(), hover_t),
+            col_accent(),
+            active_t,
+        )
+    } else {
+        col_rule_soft()
+    };
     p.rect_stroke(
         rect,
         CornerRadius::same(5),
@@ -231,7 +238,11 @@ pub fn ghost_button(ui: &mut Ui, label: &str, active: bool) -> Response {
         egui::StrokeKind::Inside,
     );
     let base_txt = lerp_color(col_text(), Color32::WHITE, hover_t * 0.35);
-    let txt = lerp_color(base_txt, col_on_accent(), active_t);
+    let txt = if enabled {
+        lerp_color(base_txt, col_on_accent(), active_t)
+    } else {
+        col_faint()
+    };
     p.galley(rect.center() - galley.size() / 2.0, galley, txt);
     resp
 }

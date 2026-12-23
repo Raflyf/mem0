@@ -50,7 +50,7 @@ impl Tab {
             Tab::Overview => "Overview",
             Tab::Memories => "Memories",
             Tab::Requests => "Requests",
-            Tab::Entities => "Entities",
+            Tab::Entities => "Graph",
             Tab::Intel => "Intel",
             Tab::Settings => "Settings",
         }
@@ -64,11 +64,17 @@ impl Tab {
                 snap.memories.len()
             ),
             Tab::Requests => format!("{} CALLS LOGGED  /  READ-ONLY", snap.requests.len()),
-            Tab::Entities => format!("{} TRACKED ENTITIES", snap.entities.len()),
+            Tab::Entities => format!("MEMORY GRAPH  /  {} ENTITIES", snap.entities.len()),
             Tab::Intel => "PROFILE  /  CONTEXT  /  DOCS  /  REVIEW QUEUE".to_string(),
             Tab::Settings => "GATEWAY, VPS TELEMETRY & REFRESH".to_string(),
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum GraphMode {
+    Graph,
+    Entities,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -128,18 +134,27 @@ pub struct App {
     pub snap: Snapshot,
     pub loading: bool,
     pub rx: Option<mpsc::Receiver<Snapshot>>,
+    pub fetch_gen: u64,
     pub tab: Tab,
     pub last_fetch: Option<Instant>,
     pub started: Instant,
     pub toast: Option<Toast>,
     pub last_error_key: Option<String>,
 
-    // Intel view state (profile, context, documents, relations, review)
+    // Intel view state (profile, context, documents, relations, review, dreaming)
     pub intel: IntelSnapshot,
     pub intel_loading: bool,
     pub intel_rx: Option<mpsc::Receiver<IntelSnapshot>>,
+    pub intel_gen: u64,
     pub review_rx: Option<mpsc::Receiver<Result<(), String>>>,
     pub review_pending: Option<String>,
+    pub dream_rx: Option<mpsc::Receiver<Result<serde_json::Value, String>>>,
+    pub dream_running: bool,
+    pub org_context_draft: String,
+    pub org_context_dirty: bool,
+    pub ctx_rx: Option<mpsc::Receiver<Result<(), String>>>,
+    pub ping_rx: Option<mpsc::Receiver<Result<u128, String>>>,
+    pub ping_pending: bool,
 
     // Memories view state
     pub mem_search: String,
@@ -156,11 +171,26 @@ pub struct App {
     pub req_sort: ReqSort,
     pub req_page: usize,
 
-    // Entities view state
+    // Entities / memory graph view state
     pub ent_search: String,
     pub ent_kind: String,
     pub ent_sort: EntSort,
     pub ent_page: usize,
+    pub graph_mode: GraphMode,
+    pub graph: GraphData,
+    pub graph_loading: bool,
+    pub graph_rx: Option<mpsc::Receiver<GraphData>>,
+    pub graph_gen: u64,
+    pub graph_params: GraphParams,
+    pub graph_zoom: f32,
+    pub graph_pan: (f32, f32),
+    pub graph_selected: Option<String>,
+    pub graph_hovered: Option<String>,
+    pub graph_drag_node: Option<String>,
+    pub graph_search: String,
+    pub graph_kind: String,
+    pub graph_app: String,
+    pub graph_show_labels: bool,
 
     // Memories kind filter
     pub mem_kind: String,
@@ -173,7 +203,7 @@ pub struct App {
     // Detail drawer
     pub selected_memory: Option<String>,
     pub selected_request: Option<String>,
-    pub selected_entity: Option<String>,
+    pub selected_entity: Option<(String, String)>,
     pub show_secret: bool,
     pub focus_search: bool,
     pub focus_gateway: bool,
@@ -204,6 +234,7 @@ impl App {
             snap: Snapshot::default(),
             loading: false,
             rx: None,
+            fetch_gen: 0,
             tab: if first_run {
                 Tab::Settings
             } else {
@@ -216,8 +247,16 @@ impl App {
             intel: IntelSnapshot::default(),
             intel_loading: false,
             intel_rx: None,
+            intel_gen: 0,
             review_rx: None,
             review_pending: None,
+            dream_rx: None,
+            dream_running: false,
+            org_context_draft: String::new(),
+            org_context_dirty: false,
+            ctx_rx: None,
+            ping_rx: None,
+            ping_pending: false,
             mem_search: String::new(),
             mem_user: String::new(),
             mem_agent: String::new(),
@@ -237,6 +276,21 @@ impl App {
             ent_kind: String::new(),
             ent_sort: EntSort::MostMemories,
             ent_page: 0,
+            graph_mode: GraphMode::Graph,
+            graph: GraphData::default(),
+            graph_loading: false,
+            graph_rx: None,
+            graph_gen: 0,
+            graph_params: GraphParams::default(),
+            graph_zoom: 1.0,
+            graph_pan: (0.0, 0.0),
+            graph_selected: None,
+            graph_hovered: None,
+            graph_drag_node: None,
+            graph_search: String::new(),
+            graph_kind: String::new(),
+            graph_app: String::new(),
+            graph_show_labels: false,
             selected_memory: None,
             selected_request: None,
             selected_entity: None,
@@ -258,6 +312,13 @@ impl App {
         if self.loading {
             return;
         }
+        self.force_refresh();
+    }
+
+    /// Starts a fresh snapshot fetch immediately, invalidating any stale in-flight worker.
+    pub fn force_refresh(&mut self) {
+        self.fetch_gen = self.fetch_gen.wrapping_add(1);
+        let gen = self.fetch_gen;
         self.loading = true;
         let cfg = self.cfg.clone();
         let ctx = self.ctx.clone();
@@ -268,6 +329,7 @@ impl App {
             let _ = tx.send(snap);
             ctx.request_repaint();
         });
+        let _ = gen;
     }
 
     /// Checks GitHub Releases off the UI thread. Startup checks are silent on
@@ -314,6 +376,7 @@ impl App {
             start: Instant::now(),
         });
         self.cfg.theme = id.key().to_string();
+        self.draft.theme = self.cfg.theme.clone();
         let _ = self.cfg.save();
         theme::sync_window_chrome(id, &accent);
         self.ctx.request_repaint();
@@ -328,6 +391,7 @@ impl App {
             return;
         }
         self.cfg.accent_hex = normalized.clone();
+        self.draft.accent_hex = normalized.clone();
         let _ = self.cfg.save();
         if self.theme == ThemeId::Acrylic {
             let from = pal();
@@ -345,6 +409,7 @@ impl App {
     pub fn set_ambient_motion(&mut self, on: bool) {
         if self.cfg.ambient_motion != on {
             self.cfg.ambient_motion = on;
+            self.draft.ambient_motion = on;
             let _ = self.cfg.save();
             self.ctx.request_repaint();
         }
@@ -362,6 +427,7 @@ impl App {
         if let UpdateStatus::Available(info) = &self.update_status {
             if !info.version.is_empty() && self.cfg.dismissed_update != info.version {
                 self.cfg.dismissed_update = info.version.clone();
+                self.draft.dismissed_update = info.version.clone();
                 let _ = self.cfg.save();
             }
         }
@@ -445,7 +511,10 @@ impl App {
             }
             Tab::Memories => self.mem_page = 0,
             Tab::Requests => self.req_page = 0,
-            Tab::Entities => self.ent_page = 0,
+            Tab::Entities => {
+                self.ent_page = 0;
+                self.load_graph();
+            }
             Tab::Intel => self.load_intel(),
             Tab::Overview => {}
         }
@@ -472,11 +541,11 @@ impl App {
             );
             return;
         }
-        if !next.gateway_url.starts_with("https://") && !next.gateway_url.starts_with("http://") {
+        if !api::valid_url(&next.gateway_url) {
             self.focus_gateway = true;
             self.toast_warning(
                 "Invalid gateway URL",
-                "The URL must start with https:// or http:// and point at your gateway.",
+                "Use a valid http:// or https:// URL without spaces or query parameters.",
                 None,
             );
             return;
@@ -489,13 +558,10 @@ impl App {
             );
             return;
         }
-        if !next.instabox_api_base.is_empty()
-            && !next.instabox_api_base.starts_with("https://")
-            && !next.instabox_api_base.starts_with("http://")
-        {
+        if !next.instabox_api_base.is_empty() && !api::valid_url(&next.instabox_api_base) {
             self.toast_warning(
                 "Invalid InstaBox API base",
-                "Leave it blank for the default https://api.instabox.sh, or start it with https://.",
+                "Leave it blank for the default https://api.instabox.sh, or enter a valid http(s):// URL.",
                 None,
             );
             return;
@@ -523,11 +589,21 @@ impl App {
                     != self.draft.instabox_machine_id.is_empty()
                 {
                     "Saved. Add both InstaBox fields to enable VPS telemetry.".to_string()
+                } else if self.cfg.gateway_url.to_ascii_lowercase().starts_with("http://")
+                    && !self.cfg.gateway_url.contains("localhost")
+                    && !self.cfg.gateway_url.contains("127.0.0.1")
+                {
+                    format!("Saved (warning: cleartext http://). Reconnecting. {}", path.display())
                 } else {
                     format!("Reconnecting with the new settings. {}", path.display())
                 };
                 self.toast_success("Configuration saved", detail);
-                self.refresh();
+                // Drop any in-flight stale fetches so the new gateway config takes effect now.
+                self.graph_rx = None;
+                self.graph_loading = false;
+                self.intel_rx = None;
+                self.intel_loading = false;
+                self.force_refresh();
             }
             Err(err) => {
                 self.toast_error("Could not save configuration", err);
@@ -562,7 +638,7 @@ impl App {
         {
             self.toast_warning(
                 "Connect your gateway",
-                "Enter your gateway URL and API key in Settings (5) to start syncing.",
+                "Enter your gateway URL and API key in Settings (6) to start syncing.",
                 Some(ToastAction::OpenSettings),
             );
         } else if self.snap.conn == Some(Conn::AuthError) {
@@ -598,6 +674,57 @@ impl App {
         }
     }
 
+    pub fn load_graph(&mut self) {
+        if self.graph_loading {
+            return;
+        }
+        self.force_load_graph();
+    }
+
+    pub fn force_load_graph(&mut self) {
+        self.graph_gen = self.graph_gen.wrapping_add(1);
+        self.graph_loading = true;
+        let cfg = self.cfg.clone();
+        let params = self.graph_params.clone();
+        let ctx = self.ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        self.graph_rx = Some(rx);
+        std::thread::spawn(move || {
+            let data = api::fetch_graph_with(&cfg, &params);
+            let _ = tx.send(data);
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_graph(&mut self) {
+        let result = match self.graph_rx.as_ref() {
+            Some(rx) => rx.try_recv(),
+            None => return,
+        };
+        match result {
+            Ok(data) => {
+                let still_exists = self
+                    .graph_selected
+                    .as_deref()
+                    .map(|id| data.resp.nodes.iter().any(|n| n.id == id))
+                    .unwrap_or(false);
+                if !still_exists {
+                    self.graph_selected = None;
+                }
+                self.graph = data;
+                self.graph_loading = false;
+                self.graph_rx = None;
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.graph_loading = false;
+                self.graph_rx = None;
+                self.graph.error =
+                    Some("Graph worker stopped unexpectedly. Press R to retry.".to_string());
+            }
+        }
+    }
+
     pub fn load_intel(&mut self) {
         if self.intel_loading {
             return;
@@ -621,6 +748,13 @@ impl App {
         };
         match result {
             Ok(intel) => {
+                if !self.org_context_dirty {
+                    self.org_context_draft = intel
+                        .context
+                        .as_ref()
+                        .map(|c| c.org.text.clone())
+                        .unwrap_or_default();
+                }
                 self.intel = intel;
                 self.intel_loading = false;
                 self.intel_rx = None;
@@ -632,6 +766,134 @@ impl App {
                 self.intel
                     .errors
                     .push("Intel worker stopped unexpectedly. Press R to retry.".to_string());
+            }
+        }
+    }
+
+    pub fn run_dreaming(&mut self, dry_run: bool) {
+        if self.dream_rx.is_some() {
+            return;
+        }
+        self.dream_running = true;
+        let cfg = self.cfg.clone();
+        let ctx = self.ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        self.dream_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = api::run_dreaming(&cfg, dry_run);
+            let _ = tx.send(res);
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_dreaming(&mut self) {
+        let result = match self.dream_rx.as_ref() {
+            Some(rx) => rx.try_recv(),
+            None => return,
+        };
+        match result {
+            Ok(Ok(stats)) => {
+                self.dream_rx = None;
+                self.dream_running = false;
+                let dups = stats.get("duplicates_found").and_then(|v| v.as_u64()).unwrap_or(0);
+                let created = stats.get("reviews_created").and_then(|v| v.as_u64()).unwrap_or(0);
+                let exp = stats.get("expiry_found").and_then(|v| v.as_u64()).unwrap_or(0);
+                let dry = stats.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false);
+                let title = if dry { "Dreaming preview done" } else { "Dreaming cycle complete" };
+                self.toast_success(
+                    title,
+                    format!("{dups} duplicate(s), {exp} expiry candidate(s), {created} review(s) queued."),
+                );
+                self.load_intel();
+            }
+            Ok(Err(err)) => {
+                self.dream_rx = None;
+                self.dream_running = false;
+                self.toast_error("Dreaming cycle failed", err);
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.dream_rx = None;
+                self.dream_running = false;
+            }
+        }
+    }
+
+    pub fn save_org_context(&mut self) {
+        if self.ctx_rx.is_some() {
+            return;
+        }
+        let cfg = self.cfg.clone();
+        let text = self.org_context_draft.clone();
+        let ctx = self.ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        self.ctx_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = api::put_context_org(&cfg, &text);
+            let _ = tx.send(res);
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_context(&mut self) {
+        let result = match self.ctx_rx.as_ref() {
+            Some(rx) => rx.try_recv(),
+            None => return,
+        };
+        match result {
+            Ok(Ok(())) => {
+                self.ctx_rx = None;
+                self.org_context_dirty = false;
+                self.toast_success("Org context saved", "New memories will use the updated policy.");
+                self.load_intel();
+            }
+            Ok(Err(err)) => {
+                self.ctx_rx = None;
+                self.toast_error("Context save failed", err);
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => self.ctx_rx = None,
+        }
+    }
+
+    pub fn ping_now(&mut self) {
+        if self.ping_rx.is_some() {
+            return;
+        }
+        self.ping_pending = true;
+        let mut cfg = self.draft.clone();
+        cfg.gateway_url = cfg.gateway_url.trim().trim_end_matches('/').to_string();
+        cfg.api_key = cfg.api_key.trim().to_string();
+        let ctx = self.ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        self.ping_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = api::ping_gateway(&cfg);
+            let _ = tx.send(res);
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_ping(&mut self) {
+        let result = match self.ping_rx.as_ref() {
+            Some(rx) => rx.try_recv(),
+            None => return,
+        };
+        match result {
+            Ok(Ok(ms)) => {
+                self.ping_rx = None;
+                self.ping_pending = false;
+                self.toast_success("Gateway reachable", format!("Ping succeeded in {ms} ms."));
+            }
+            Ok(Err(err)) => {
+                self.ping_rx = None;
+                self.ping_pending = false;
+                self.toast_error("Connection test failed", err);
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.ping_rx = None;
+                self.ping_pending = false;
             }
         }
     }
@@ -691,6 +953,9 @@ impl App {
                 self.handle_fetch_errors();
                 if self.tab == Tab::Intel {
                     self.load_intel();
+                }
+                if self.tab == Tab::Entities {
+                    self.load_graph();
                 }
             }
             Err(mpsc::TryRecvError::Empty) => {}
@@ -767,6 +1032,15 @@ impl App {
             self.focus_search = true;
             return;
         }
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if self.selected_memory.take().is_some()
+                || self.selected_request.take().is_some()
+                || self.selected_entity.take().is_some()
+                || self.graph_selected.take().is_some()
+            {
+                return;
+            }
+        }
         if ctx.egui_wants_keyboard_input() {
             return;
         }
@@ -784,16 +1058,14 @@ impl App {
         } else if pressed(egui::Key::Num4) {
             self.goto(Tab::Entities);
         } else if pressed(egui::Key::Num5) {
+            self.goto(Tab::Intel);
+        } else if pressed(egui::Key::Num6) {
             self.goto(Tab::Settings);
         } else if pressed(egui::Key::R) || pressed(egui::Key::F5) {
             self.refresh();
         } else if pressed(egui::Key::Slash) {
             self.goto(Tab::Memories);
             self.focus_search = true;
-        } else if pressed(egui::Key::Escape) {
-            self.selected_memory = None;
-            self.selected_request = None;
-            self.selected_entity = None;
         }
     }
 
@@ -976,13 +1248,17 @@ impl App {
                     .layout_no_wrap(title.to_string(), disp(21.0, col_text()), col_text())
                     .size()
                     .x;
-                ui.painter().text(
-                    Pos2::new(rect.left() + 16.0 + title_w, rect.top() + 25.0),
-                    Align2::LEFT_CENTER,
-                    kicker,
-                    mono_id(8.0),
-                    col_faint(),
-                );
+                let kicker_x = rect.left() + 16.0 + title_w;
+                let kicker_room = (rect.right() - 404.0 - kicker_x).max(0.0);
+                if kicker_room > 48.0 {
+                    ui.painter().text(
+                        Pos2::new(kicker_x, rect.top() + 25.0),
+                        Align2::LEFT_CENTER,
+                        truncate(&kicker, fit_chars(kicker_room, 8.0)),
+                        mono_id(8.0),
+                        col_faint(),
+                    );
+                }
 
                 // Right cluster built right-to-left using a fixed-width strip.
                 let mut right = rect.right();
@@ -1090,9 +1366,13 @@ impl App {
                     col,
                 );
                 let sub = if online {
+                    let rtt = if self.snap.gateway_latency_ms > 0 {
+                        self.snap.gateway_latency_ms
+                    } else {
+                        self.snap.latency_ms
+                    };
                     format!(
-                        "{} ms  /  {}",
-                        self.snap.latency_ms,
+                        "{rtt} ms  /  {}",
                         self.snap
                             .health
                             .as_ref()
@@ -1520,8 +1800,12 @@ impl eframe::App for App {
         let ctx = root.ctx().clone();
         self.tick_theme();
         self.poll_worker();
+        self.poll_graph();
         self.poll_intel();
         self.poll_review();
+        self.poll_dreaming();
+        self.poll_context();
+        self.poll_ping();
         self.poll_update();
         self.keys(&ctx);
         self.auto_refresh_tick();
@@ -1563,8 +1847,13 @@ impl eframe::App for App {
             } else {
                 self.selected_request = None;
             }
-        } else if let Some(id) = self.selected_entity.clone() {
-            if self.snap.entities.iter().any(|e| e.id == id) {
+        } else if let Some((kind, id)) = self.selected_entity.clone() {
+            if self
+                .snap
+                .entities
+                .iter()
+                .any(|e| e.id == id && e.kind.as_deref().unwrap_or("node") == kind.as_str())
+            {
                 Panel::right("entity_detail")
                     .exact_size(360.0)
                     .resizable(false)

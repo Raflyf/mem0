@@ -25,19 +25,40 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Resolve version
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Resolve and validate version
         id: ver
         run: |
+          $cargo = Get-Content desktop/Cargo.toml -Raw
+          $m = [regex]::Match($cargo, '(?m)^version\s*=\s*"([^"]+)"')
+          if (-not $m.Success) { throw "Could not read version from desktop/Cargo.toml" }
+          $cargoVer = $m.Groups[1].Value
           $ref = "${{ github.ref }}"
           if ($ref -like 'refs/tags/v*') {
-            $version = $ref.Substring('refs/tags/v'.Length)
+            $tagVer = $ref.Substring('refs/tags/v'.Length)
+            if ($tagVer -ne $cargoVer) {
+              throw "Tag version '$tagVer' does not match desktop/Cargo.toml '$cargoVer'"
+            }
+            $version = $tagVer
           } else {
-            $cargo = Get-Content desktop/Cargo.toml -Raw
-            $m = [regex]::Match($cargo, '(?m)^version\s*=\s*"([^"]+)"')
-            $version = $m.Groups[1].Value
+            $version = $cargoVer
+          }
+          if ($version -notmatch '^\d+\.\d+\.\d+$') {
+            throw "MSI version must be strict numeric X.Y.Z, got '$version'"
           }
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           Write-Host "Building version $version"
+
+      - name: Run gateway tests
+        run: |
+          python -m pip install --quiet -r gateway/requirements.txt pytest
+          python -m pytest gateway/tests -q
+
+      - name: Run desktop tests
+        run: cargo test --locked --manifest-path desktop/Cargo.toml
 
       - name: Build release binary
         run: cargo build --release --locked --manifest-path desktop/Cargo.toml
@@ -56,6 +77,7 @@ jobs:
           $license = (Resolve-Path "packaging/wix/License.rtf").Path
           $art = (Resolve-Path "packaging/wix/assets").Path
           wix extension add -g WixToolset.UI.wixext/5.0.2
+          if ($LASTEXITCODE -ne 0) { throw "wix extension add failed" }
           wix build packaging/wix/Mem0Monitor.wxs `
             -arch x64 `
             -ext WixToolset.UI.wixext `

@@ -67,10 +67,18 @@ impl Client {
     }
 
     fn post(&self, path: &str, body: &serde_json::Value) -> Result<String, ApiError> {
+        self.send_json("POST", path, body)
+    }
+
+    fn put(&self, path: &str, body: &serde_json::Value) -> Result<String, ApiError> {
+        self.send_json("PUT", path, body)
+    }
+
+    fn send_json(&self, method: &str, path: &str, body: &serde_json::Value) -> Result<String, ApiError> {
         let url = format!("{}{}", self.base, path);
         let mut req = self
             .agent
-            .post(&url)
+            .request(method, &url)
             .set("Accept", "application/json")
             .set("Content-Type", "application/json")
             .set(
@@ -100,6 +108,18 @@ impl Client {
     }
 }
 
+fn encode_path_segment(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for b in value.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 fn extract_detail(body: &str) -> String {
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(body) {
         if let Some(detail) = value.get("detail") {
@@ -111,14 +131,30 @@ fn extract_detail(body: &str) -> String {
     }
     let clean = body.trim();
     if clean.is_empty() {
-        "request failed".to_string()
-    } else {
-        clean.chars().take(180).collect()
+        return "request failed".to_string();
     }
+    let lower = clean.to_ascii_lowercase();
+    if lower.starts_with("<!doctype") || lower.starts_with("<html") || lower.contains("<body") {
+        return "upstream returned an HTML error page".to_string();
+    }
+    clean.chars().take(180).collect()
 }
 
-fn valid_url(url: &str) -> bool {
-    url.starts_with("http://") || url.starts_with("https://")
+pub fn valid_url(url: &str) -> bool {
+    let s = url.trim();
+    if s.contains(char::is_whitespace) || s.contains('?') || s.contains('#') {
+        return false;
+    }
+    let lower = s.to_ascii_lowercase();
+    let rest = if let Some(r) = lower.strip_prefix("https://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("http://") {
+        r
+    } else {
+        return false;
+    };
+    let host = rest.split('/').next().unwrap_or("");
+    !host.is_empty() && !host.starts_with(':')
 }
 
 fn fetch_vps(cfg: &Config) -> (Option<VpsMachine>, Option<String>) {
@@ -157,7 +193,8 @@ fn fetch_vps(cfg: &Config) -> (Option<VpsMachine>, Option<String>) {
         .timeout_connect(Duration::from_secs(4))
         .timeout(Duration::from_secs(10))
         .build();
-    let url = format!("{base}/v1/machines/{machine_id}");
+    let encoded_machine = encode_path_segment(machine_id);
+    let url = format!("{base}/v1/machines/{encoded_machine}");
     let resp = agent
         .get(&url)
         .set("Accept", "application/json")
@@ -271,8 +308,14 @@ pub fn fetch_snapshot(cfg: &Config) -> Snapshot {
     }
 
     let client = Client::new(&base, &cfg.api_key);
+    let gw_started = Instant::now();
     let health = match client.get_json::<Health>("/health") {
-        Ok(h) => Some(h),
+        Ok(h) => {
+            if h.upstream == Some(false) {
+                errors.push("Gateway reports upstream API is degraded or offline.".to_string());
+            }
+            Some(h)
+        }
         Err(err) => {
             if err.status == 0 {
                 let (vps, vps_error) = vps_job
@@ -287,10 +330,11 @@ pub fn fetch_snapshot(cfg: &Config) -> Snapshot {
                 snap.latency_ms = started.elapsed().as_millis();
                 return snap;
             }
-            errors.push(format!("Health: {}", err.message));
+            errors.push(format!("Health (HTTP {}): {}", err.status, err.message));
             None
         }
     };
+    let health_upstream_ok = health.as_ref().and_then(|h| h.upstream).unwrap_or(false);
     snap.health = health;
 
     let stats = match client.get_json::<Stats>("/v1/stats/") {
@@ -307,28 +351,38 @@ pub fn fetch_snapshot(cfg: &Config) -> Snapshot {
             None
         }
         Err(err) => {
-            snap.conn = Some(Conn::Online);
-            errors.push(format!("Stats: {}", err.message));
+            snap.conn = Some(if health_upstream_ok {
+                Conn::Online
+            } else {
+                Conn::Offline
+            });
+            errors.push(format!("Stats (HTTP {}): {}", err.status, err.message));
             None
         }
     };
+    snap.gateway_latency_ms = gw_started.elapsed().as_millis();
     snap.stats = stats;
 
     if snap.conn == Some(Conn::Online) {
         let (memories, total) = fetch_memories(&client, &mut errors);
+        let mem_len = memories.len();
         snap.memories = memories;
         if let Some(t) = total {
             snap.memories_total = t;
         } else if let Some(s) = &snap.stats {
             snap.memories_total = s.total;
         }
+        snap.memories_truncated =
+            mem_len >= (MAX_MEMORY_PAGES * MEMORY_PAGE_SIZE) as usize && snap.memories_total as usize > mem_len;
 
         match client.get_json::<RequestPage>(&format!("/v1/requests/?limit={REQUEST_LIMIT}")) {
             Ok(p) => snap.requests = p.results,
             Err(err) => errors.push(format!("Requests: {}", err.message)),
         }
 
-        snap.entities = fetch_entities(&client, &mut errors);
+        let entities = fetch_entities(&client, &mut errors);
+        snap.entities_truncated = entities.len() >= (MAX_ENTITY_PAGES * 100) as usize;
+        snap.entities = entities;
     }
 
     let (vps, vps_error) = vps_job
@@ -384,11 +438,100 @@ pub fn fetch_intel(cfg: &Config) -> IntelSnapshot {
         }
         Err(err) => out.errors.push(format!("Review: {}", err.message)),
     }
+    match client.get_json::<DreamingStatus>("/v1/dreaming/status/") {
+        Ok(v) => out.dreaming = Some(v),
+        Err(err) if err.status == 403 => {}
+        Err(err) => out.errors.push(format!("Dreaming: {}", err.message)),
+    }
     out.fetched_at = Some(Local::now());
     out
 }
 
-/// Approve or decline a pending review item.
+/// Loads the memory graph (`/v1/graph/`) with explicit options and computes
+/// its deterministic force-directed layout in the calling worker thread.
+pub fn fetch_graph_with(cfg: &Config, params: &GraphParams) -> GraphData {
+    let base = cfg.trimmed_gateway();
+    if base.is_empty() || !valid_url(&base) {
+        return GraphData {
+            error: Some("Gateway URL is not configured.".to_string()),
+            fetched_at: Some(Local::now()),
+            ..Default::default()
+        };
+    }
+    let client = Client::new(&base, &cfg.api_key);
+    let limit = params.limit.clamp(10, 1000);
+    let path = format!(
+        "/v1/graph/?limit={limit}&include_implicit={}&include_declined={}&include_superseded={}",
+        params.include_implicit, params.include_declined, params.include_superseded
+    );
+    match client.get_json::<GraphResponse>(&path) {
+        Ok(resp) => {
+            let pos = crate::graph::layout(&resp.nodes, &resp.edges);
+            GraphData {
+                resp,
+                pos,
+                fetched_at: Some(Local::now()),
+                error: None,
+            }
+        }
+        Err(err) => GraphData {
+            error: Some(format!("Graph: {}", err.message)),
+            fetched_at: Some(Local::now()),
+            ..Default::default()
+        },
+    }
+}
+
+/// Fast gateway ping for Settings "TEST NOW" without pulling full snapshots.
+pub fn ping_gateway(cfg: &Config) -> Result<u128, String> {
+    let base = cfg.trimmed_gateway();
+    if base.is_empty() || !valid_url(&base) {
+        return Err("Gateway URL is not configured or invalid.".to_string());
+    }
+    let started = Instant::now();
+    let client = Client::new(&base, &cfg.api_key);
+    let _: serde_json::Value = client
+        .get_json("/v1/ping/")
+        .map_err(|err| {
+            if err.status == 401 || err.status == 403 {
+                format!("Authentication failed (HTTP {}).", err.status)
+            } else {
+                format!("Ping failed: {}", err.message)
+            }
+        })?;
+    Ok(started.elapsed().as_millis())
+}
+
+/// Trigger one dreaming cycle (dry-run or live suggestion creation).
+pub fn run_dreaming(cfg: &Config, dry_run: bool) -> Result<serde_json::Value, String> {
+    let base = cfg.trimmed_gateway();
+    if base.is_empty() || !valid_url(&base) {
+        return Err("Gateway URL is not configured.".to_string());
+    }
+    let client = Client::new(&base, &cfg.api_key);
+    let body = serde_json::json!({ "dry_run": dry_run });
+    let raw = client
+        .post("/v1/dreaming/run/", &body)
+        .map_err(|err| err.message)?;
+    serde_json::from_str::<serde_json::Value>(&raw)
+        .map_err(|err| format!("Invalid dreaming response: {err}"))
+}
+
+/// Save the organisation-wide memory extraction context.
+pub fn put_context_org(cfg: &Config, text: &str) -> Result<(), String> {
+    let base = cfg.trimmed_gateway();
+    if base.is_empty() || !valid_url(&base) {
+        return Err("Gateway URL is not configured.".to_string());
+    }
+    let client = Client::new(&base, &cfg.api_key);
+    let body = serde_json::json!({ "text": text });
+    client
+        .put("/v1/context/org/", &body)
+        .map(|_| ())
+        .map_err(|err| err.message)
+}
+
+/// Approve, decline, or undo a review item.
 pub fn decide_review(cfg: &Config, review_id: &str, action: &str) -> Result<(), String> {
     let base = cfg.trimmed_gateway();
     if base.is_empty() || !valid_url(&base) {
@@ -396,8 +539,39 @@ pub fn decide_review(cfg: &Config, review_id: &str, action: &str) -> Result<(), 
     }
     let client = Client::new(&base, &cfg.api_key);
     let body = serde_json::json!({ "action": action });
+    let encoded_id = encode_path_segment(review_id);
     client
-        .post(&format!("/v1/review/{review_id}/"), &body)
+        .post(&format!("/v1/review/{encoded_id}/"), &body)
         .map(|_| ())
         .map_err(|err| err.message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn valid_url_rejects_whitespace_query_and_empty_host() {
+        assert!(valid_url("https://mem0.example.com"));
+        assert!(valid_url("HTTPS://localhost:8000"));
+        assert!(!valid_url("https://"));
+        assert!(!valid_url("https://host/path?a=1"));
+        assert!(!valid_url("https://bad host"));
+        assert!(!valid_url("ftp://example.com"));
+    }
+
+    #[test]
+    fn encode_path_segment_escapes_reserved_chars() {
+        assert_eq!(encode_path_segment("rev_abc-123"), "rev_abc-123");
+        assert_eq!(encode_path_segment("a/b?c#d"), "a%2Fb%3Fc%23d");
+    }
+
+    #[test]
+    fn extract_detail_strips_html_error_pages() {
+        assert_eq!(
+            extract_detail("<html><body>502 Bad Gateway</body></html>"),
+            "upstream returned an HTML error page"
+        );
+        assert_eq!(extract_detail(r#"{"detail":"bad key"}"#), "bad key");
+    }
 }
