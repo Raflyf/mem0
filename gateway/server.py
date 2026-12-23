@@ -23,18 +23,45 @@ import asyncio
 import concurrent.futures
 import hmac
 import json
+import logging
+import math
 import os
 import re
 import sqlite3
+import sys
 import threading
 import time
 import uuid
 from collections import Counter
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
 import httpx
 from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse
+
+# Local extension package (copied next to server.py on the VPS).
+_BASE_DIR = Path(__file__).resolve().parent
+if str(_BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(_BASE_DIR))
+
+from mem0_ext import config as ext_config  # noqa: E402
+from mem0_ext.documents import DocumentError, DocumentService  # noqa: E402
+from mem0_ext.intelligence import (  # noqa: E402
+    ContextService,
+    DreamingWorker,
+    RelationService,
+    audit,
+    build_profile,
+    list_audit,
+    shingle_jaccard,
+)
+from mem0_ext.security import KeyService, has_scope, master_principal  # noqa: E402
+from mem0_ext.storage import EmbedderClient, ExtensionStore, now_iso  # noqa: E402
+
+LOG = logging.getLogger("mem0-gateway")
+logging.basicConfig(level=os.environ.get("MEM0_LOG_LEVEL", "INFO"))
 
 API_TOKEN = os.environ["MEM0_SERVER_API_KEY"]
 UPSTREAM_URL = os.environ.get("MEM0_UPSTREAM_URL", "http://127.0.0.1:8888").rstrip("/")
@@ -43,6 +70,28 @@ HISTORY_DB_PATH = os.environ.get("MEM0_HISTORY_DB_PATH", "/data/mem0/official/hi
 UPSTREAM_TIMEOUT = float(os.environ.get("MEM0_UPSTREAM_TIMEOUT", "110"))
 ALL_MEMORIES_LIMIT = 1000
 APP_VERSION = "2.2.1-official"
+EXTENSIONS_VERSION = ext_config.EXTENSION_VERSION
+FEATURES = [
+    "read_model",
+    "profile",
+    "context",
+    "search_enrichment",
+    "semantic_forget",
+    "relations",
+    "review_queue",
+    "documents",
+    "hybrid_search",
+    "scoped_keys",
+    "audit",
+    "dreaming",
+    "graph",
+]
+DB_DSN = (
+    os.environ.get("MEM0_DB_DSN")
+    or os.environ.get("MEM0_PG_DSN")
+    or ""
+).strip()
+
 # /v1/ping, /v1/stats, dan add dengan infer=true semuanya butuh ringkasan
 # konfigurasi upstream. Tanpa cache, tiap panggilan menulis baris /configure
 # baru ke request log resmi dan membuat dashboard tampak seperti polling.
@@ -50,6 +99,24 @@ CONFIG_CACHE_TTL = float(os.environ.get("MEM0_CONFIG_CACHE_TTL", "900"))
 _config_summary_cache: Dict[str, Any] = {}
 _config_summary_cached_at = 0.0
 _config_summary_lock = threading.Lock()
+
+# Gateway-owned extension storage. Postgres is preferred; SQLite is a
+# development/outage fallback so the gateway never fails to boot.
+_ext_store = ExtensionStore(DB_DSN)
+_embedder = EmbedderClient()
+_documents = DocumentService(_ext_store, _embedder)
+_context = ContextService(_ext_store)
+_relations = RelationService(_ext_store)
+_keys = KeyService(_ext_store, API_TOKEN)
+_dreaming: Optional[DreamingWorker] = None
+
+_read_cache_lock = threading.Lock()
+_read_cache_items: List[Dict[str, Any]] = []
+_read_cache_at = 0.0
+_read_cache_source = "none"
+_read_cache_error: Optional[str] = None
+_profile_cache_lock = threading.Lock()
+_profile_cache: Dict[str, Dict[str, Any]] = {}
 
 # ---------------------------------------------------------------------------
 # Scope kanonik: nama jelas (user/proyek/harness/pekerjaan), bukan angka/hash
@@ -400,8 +467,82 @@ def _request_api_token(request: Request) -> str:
 
 def verify_auth(request: Request):
     token = _request_api_token(request)
-    if not token or not hmac.compare_digest(token, API_TOKEN):
+    principal = _keys.authenticate(token)
+    if not principal:
         raise HTTPException(status_code=401, detail="Invalid or missing API key")
+    request.state.principal = principal
+
+
+def _principal(request: Request) -> Dict[str, Any]:
+    value = getattr(request.state, "principal", None)
+    if isinstance(value, dict):
+        return value
+    # Every route that needs a principal declares Depends(verify_auth). Falling
+    # back to master here would silently bypass authentication if one did not.
+    raise HTTPException(status_code=401, detail="Invalid or missing API key")
+
+
+def _enforce_scope(principal: Dict[str, Any], scope: str) -> None:
+    if not has_scope(principal, scope):
+        raise HTTPException(status_code=403, detail=f"API key is missing the '{scope}' scope")
+
+
+def _require_admin(principal: Dict[str, Any]) -> None:
+    if not (principal.get("master") or has_scope(principal, "admin")):
+        raise HTTPException(status_code=403, detail="This endpoint requires an admin or master key")
+
+
+def _principal_constraints(principal: Dict[str, Any]) -> Dict[str, str]:
+    out: Dict[str, str] = {}
+    if principal.get("user_id"):
+        out["user_id"] = str(principal["user_id"])
+    if principal.get("app_id"):
+        out["app_id"] = str(principal["app_id"])
+    return out
+
+
+def _assert_principal_scope(
+    principal: Dict[str, Any],
+    *,
+    user_id: Optional[str] = None,
+    app_id: Optional[str] = None,
+) -> None:
+    """Reject explicit scope values outside a scoped key's grant."""
+    if principal.get("user_id") and user_id and str(principal["user_id"]) != str(user_id):
+        raise HTTPException(status_code=403, detail="API key is restricted to another user_id")
+    if principal.get("app_id") and app_id and str(principal["app_id"]) != str(app_id):
+        raise HTTPException(status_code=403, detail="API key is restricted to another app_id")
+
+
+def _assert_memory_access(principal: Dict[str, Any], item: Dict[str, Any]) -> None:
+    if principal.get("master"):
+        return
+    md = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+    user_id = item.get("user_id") or md.get("user_id")
+    app_id = item.get("app_id") or md.get("app_id")
+    _assert_principal_scope(principal, user_id=str(user_id) if user_id else None, app_id=str(app_id) if app_id else None)
+
+
+def _filter_principal_items(items: List[Dict[str, Any]], principal: Dict[str, Any]) -> List[Dict[str, Any]]:
+    if principal.get("master"):
+        return items
+    out: List[Dict[str, Any]] = []
+    for item in items:
+        try:
+            _assert_memory_access(principal, item)
+        except HTTPException:
+            continue
+        out.append(item)
+    return out
+
+
+def _accessible_memory(memory_id: str, principal: Dict[str, Any]) -> Dict[str, Any]:
+    res = _upstream("GET", f"/memories/{memory_id}")
+    if res is None or res == {}:
+        raise HTTPException(status_code=404, detail="Memory not found")
+    item = _normalize_memory(res)
+    _assert_memory_access(principal, item)
+    return item
 
 
 # ---------------------------------------------------------------------------
@@ -545,11 +686,96 @@ def _normalize_memory(item: Any) -> Dict[str, Any]:
 
 
 def _upstream_all_memories() -> List[Dict[str, Any]]:
+    """Legacy fallback: upstream list is capped at 1000 by Mem0 OSS."""
     data = _upstream("GET", "/memories", params={"top_k": ALL_MEMORIES_LIMIT})
     raw = data.get("results", []) if isinstance(data, dict) else []
     if not isinstance(raw, list):
         return []
     return [_normalize_memory(item) for item in raw if isinstance(item, dict)]
+
+
+def _invalidate_read_cache() -> None:
+    global _read_cache_at
+    with _read_cache_lock:
+        _read_cache_at = 0.0
+        _read_cache_items.clear()
+    with _profile_cache_lock:
+        _profile_cache.clear()
+
+
+def _is_internal_memory(item: Dict[str, Any]) -> bool:
+    md = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+    return (
+        str(item.get("agent_id") or md.get("agent_id") or "") == "mem0-docs"
+        or str(md.get("doc_kind") or "") == "chunk"
+        or str(md.get("internal") or "").lower() == "true"
+    )
+
+
+def _read_all_memories(*, force: bool = False) -> List[Dict[str, Any]]:
+    """Return all memories through the SQL read-model (no 1000 cap) with cache.
+
+    If Postgres is not configured or a query fails, the function falls back to
+    the upstream API and records the reason in health/stats.  The returned
+    objects use the gateway-normalized shape (metadata + promoted app_id).
+    """
+    global _read_cache_items, _read_cache_at, _read_cache_source, _read_cache_error
+    now = time.monotonic()
+    with _read_cache_lock:
+        if (
+            not force
+            and _read_cache_at
+            and (now - _read_cache_at) < ext_config.READ_CACHE_TTL
+        ):
+            return list(_read_cache_items)
+    items: List[Dict[str, Any]] = []
+    source = "upstream"
+    error: Optional[str] = None
+    if _ext_store.is_postgres:
+        try:
+            raw = _ext_store.read_memories() or []
+            items = [_normalize_memory(item) for item in raw if isinstance(item, dict)]
+            source = "postgres"
+        except Exception as exc:  # pragma: no cover - requires DB outage
+            error = f"{type(exc).__name__}: {str(exc)[:180]}"
+            LOG.warning("read-model failed, falling back to upstream: %s", error)
+    if source != "postgres":
+        try:
+            items = _upstream_all_memories()
+            source = "upstream-capped"
+        except HTTPException as exc:
+            error = f"upstream: {_sanitize_detail(exc.detail)}"
+            LOG.warning("upstream list failed: %s", error)
+            items = []
+    items = [item for item in items if not _is_internal_memory(item)]
+    with _read_cache_lock:
+        _read_cache_items = items
+        _read_cache_at = time.monotonic()
+        _read_cache_source = source
+        _read_cache_error = error
+    return list(items)
+
+
+def _read_model_health() -> Dict[str, Any]:
+    with _read_cache_lock:
+        return {
+            "enabled": _ext_store.is_postgres,
+            "source": _read_cache_source,
+            "cached_items": len(_read_cache_items),
+            "cache_ttl_seconds": ext_config.READ_CACHE_TTL,
+            "error": _read_cache_error or _ext_store.db_error,
+        }
+
+
+def _find_memory(memory_id: str) -> Optional[Dict[str, Any]]:
+    for item in _read_all_memories():
+        if str(item.get("id") or "") == str(memory_id):
+            return item
+    return None
+
+
+def _memory_map() -> Dict[str, Dict[str, Any]]:
+    return {str(item.get("id")): item for item in _read_all_memories() if item.get("id")}
 
 
 def _sort_by_time_desc(items: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -746,6 +972,78 @@ def _remember_event(event_id: str, results: List[Any]) -> None:
     _set_event(event_id, {"id": event_id, "status": "SUCCEEDED", "results": results})
 
 
+def _extract_linked_map(result_list: List[Any]) -> Dict[str, List[str]]:
+    linked: Dict[str, List[str]] = {}
+    for item in result_list:
+        if not isinstance(item, dict):
+            continue
+        mid = str(item.get("id") or "")
+        if not mid:
+            continue
+        values: List[Any] = []
+        raw = item.get("linked_memory_ids")
+        if isinstance(raw, list):
+            values.extend(raw)
+        md = item.get("metadata")
+        if isinstance(md, dict) and isinstance(md.get("linked_memory_ids"), list):
+            values.extend(md["linked_memory_ids"])
+        ids = [str(x) for x in values if x and str(x) != mid]
+        if ids:
+            linked[mid] = list(dict.fromkeys(ids))
+    return linked
+
+
+def _post_add_relations(
+    result_list: List[Any],
+    scope: Dict[str, Any],
+    metadata: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Refresh the read model and persist relation suggestions for new facts."""
+    try:
+        _invalidate_read_cache()
+        all_items = _read_all_memories(force=True)
+        if len(all_items) > ext_config.RELATION_MAX_ITEMS:
+            # Keep add latency predictable on large corpora: explicit
+            # extraction hints still create relations through lookup_memory.
+            LOG.info(
+                "relation proposal limited to extraction hints (%s memories > %s)",
+                len(all_items),
+                ext_config.RELATION_MAX_ITEMS,
+            )
+            all_items = []
+        by_id = {str(item.get("id")): item for item in all_items if item.get("id")}
+        new_items: List[Dict[str, Any]] = []
+        for item in result_list:
+            if not isinstance(item, dict):
+                continue
+            mid = str(item.get("id") or "")
+            if not mid:
+                continue
+            known = by_id.get(mid)
+            if known:
+                new_items.append(known)
+                continue
+            new_items.append(
+                {
+                    "id": mid,
+                    "memory": item.get("memory") or item.get("data") or "",
+                    "user_id": scope.get("user_id"),
+                    "agent_id": scope.get("agent_id"),
+                    "run_id": scope.get("run_id"),
+                    "metadata": dict(metadata),
+                    "created_at": item.get("created_at") or now_iso(),
+                }
+            )
+        if not new_items:
+            return {"relations_created": 0}
+        linked_map = _extract_linked_map(result_list)
+        created = _relations.propose_relations(new_items, all_items, linked_map=linked_map)
+        return {"relations_created": len(created), "relations": created}
+    except Exception as exc:  # relations must never fail an add
+        LOG.warning("post-add relation processing failed: %s", str(exc)[:200])
+        return {"relations_created": 0, "error": f"{type(exc).__name__}: {str(exc)[:160]}"}
+
+
 # ---------------------------------------------------------------------------
 # Filter Platform -> DNF untuk /search OSS
 # ---------------------------------------------------------------------------
@@ -872,7 +1170,16 @@ def _search_once(clause: Dict[str, Any], query: str, top_k: int, threshold: Any,
         payload["explain"] = True
     if show_expired:
         payload["show_expired"] = True
-    res = _upstream("POST", "/search", json_body=payload)
+    try:
+        res = _upstream("POST", "/search", json_body=payload)
+    except HTTPException as exc:
+        if exc.status_code in (502, 503, 504):
+            raise HTTPException(
+                status_code=503,
+                detail=f"search_unavailable: {_sanitize_detail(exc.detail)}",
+                headers={"Retry-After": "5"},
+            )
+        raise
     if isinstance(res, dict):
         results = res.get("results")
         if isinstance(results, list):
@@ -882,29 +1189,228 @@ def _search_once(clause: Dict[str, Any], query: str, top_k: int, threshold: Any,
     return []
 
 
-def _platform_search(body: Dict[str, Any]) -> Dict[str, Any]:
+def _parse_age_days(value: Any) -> Optional[float]:
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError:
+        try:
+            dt = datetime.fromisoformat(raw[:10])
+        except ValueError:
+            return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return max(0.0, (datetime.now(timezone.utc) - dt.astimezone(timezone.utc)).total_seconds() / 86400.0)
+
+
+def _compact_metadata(md: Any) -> Dict[str, Any]:
+    if not isinstance(md, dict):
+        return {}
+    keep = {
+        "kind",
+        "type",
+        "app_id",
+        "source",
+        "created_at",
+        "updated_at",
+        "session_id",
+        "category",
+        "categories",
+        "profile_section",
+        "review_status",
+        "capture_mode",
+        "attributed_to",
+    }
+    return {k: v for k, v in md.items() if k in keep and v is not None}
+
+
+def _related_memories(
+    results: List[Dict[str, Any]],
+    principal: Dict[str, Any],
+    *,
+    include_related: bool,
+) -> None:
+    if not include_related or not results:
+        return
+    all_map = {str(item.get("id")): item for item in _read_all_memories() if item.get("id")}
+    for item in results:
+        mid = str(item.get("id") or "")
+        if not mid:
+            continue
+        related: List[Dict[str, Any]] = []
+        for rel in _relations.relations_for(mid):
+            other_id = str(rel.get("memory_id") or "")
+            other = all_map.get(other_id)
+            if not other:
+                continue
+            try:
+                _assert_memory_access(principal, other)
+            except HTTPException:
+                continue
+            related.append(
+                {
+                    "id": other_id,
+                    "relation": rel.get("relation"),
+                    "status": rel.get("status"),
+                    "direction": rel.get("direction"),
+                    "confidence": rel.get("confidence"),
+                    "memory": str(other.get("memory") or "")[:240],
+                }
+            )
+        if related:
+            item["related"] = related
+
+
+def _apply_search_postprocessing(
+    results: List[Dict[str, Any]],
+    *,
+    top_k: int,
+    principal: Dict[str, Any],
+    body: Dict[str, Any],
+    include: Dict[str, Any],
+) -> Dict[str, Any]:
+    hidden = set() if bool(include.get("forgotten")) else _relations.hidden_memory_ids()
+    filtered: List[Dict[str, Any]] = []
+    for item in results:
+        if not isinstance(item, dict):
+            continue
+        mid = str(item.get("id") or "")
+        if not mid or mid in hidden:
+            continue
+        try:
+            _assert_memory_access(principal, item)
+        except HTTPException:
+            continue
+        filtered.append(item)
+
+    dedupe = body.get("dedupe", True)
+    dedupe = bool(dedupe) if isinstance(dedupe, bool) else True
+    diversity = body.get("diversity", ext_config.DIVERSITY_ENABLED)
+    diversity = bool(diversity) if isinstance(diversity, bool) else ext_config.DIVERSITY_ENABLED
+    recency_boost = body.get("recency_boost", ext_config.RECENCY_BOOST)
+    recency_boost = bool(recency_boost) if isinstance(recency_boost, bool) else ext_config.RECENCY_BOOST
+    try:
+        dedupe_threshold = float(body.get("dedupe_threshold") or ext_config.RERANK_DEDUPE_THRESHOLD)
+    except (TypeError, ValueError):
+        dedupe_threshold = ext_config.RERANK_DEDUPE_THRESHOLD
+    dedupe_threshold = min(1.0, max(0.5, dedupe_threshold))
+    explain = bool(body.get("explain"))
+    max_chars = body.get("max_chars")
+    try:
+        max_chars = int(max_chars) if max_chars is not None else 0
+    except (TypeError, ValueError):
+        max_chars = 0
+    max_chars = max(0, min(20_000, max_chars))
+    compact = bool(body.get("compact"))
+    max_total = body.get("max_total_chars")
+    try:
+        max_total = int(max_total) if max_total is not None else 0
+    except (TypeError, ValueError):
+        max_total = 0
+
+    dynamic_kinds = {"session_summary", "error_resolution", "implementation", "verification"}
+    for item in filtered:
+        md = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+        kind = str(md.get("kind") or md.get("type") or "record")
+        score = _as_number(item.get("score")) or 0.0
+        if recency_boost and kind in dynamic_kinds:
+            age = _parse_age_days(item.get("updated_at") or item.get("created_at"))
+            if age is not None:
+                mult = 1.0 + 0.06 * math.exp(-age / 14.0)
+                item["score"] = round(score * mult, 6)
+                if explain:
+                    details = item.get("score_details") if isinstance(item.get("score_details"), dict) else {}
+                    details = dict(details)
+                    details["gateway"] = {
+                        "original_score": round(score, 6),
+                        "recency_multiplier": round(mult, 6),
+                    }
+                    item["score_details"] = details
+    filtered.sort(key=lambda m: (_as_number(m.get("score")) or 0.0), reverse=True)
+
+    duplicates_removed = 0
+    if dedupe:
+        kept: List[Dict[str, Any]] = []
+        for item in filtered:
+            text = str(item.get("memory") or "")
+            if any(
+                shingle_jaccard(text, str(existing.get("memory") or "")) >= dedupe_threshold
+                for existing in kept
+            ):
+                duplicates_removed += 1
+                continue
+            kept.append(item)
+        filtered = kept
+
+    if diversity and len(filtered) > 1:
+        per_kind = max(2, math.ceil(max(1, top_k) / 3))
+        counts: Counter = Counter()
+        primary: List[Dict[str, Any]] = []
+        overflow: List[Dict[str, Any]] = []
+        for item in filtered:
+            md = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+            kind = str(md.get("kind") or md.get("type") or "record")
+            if counts[kind] < per_kind:
+                primary.append(item)
+                counts[kind] += 1
+            else:
+                overflow.append(item)
+        filtered = primary + overflow
+
+    filtered = filtered[: max(1, top_k)]
+    context_chars = 0
+    output: List[Dict[str, Any]] = []
+    for item in filtered:
+        item = dict(item)
+        memory = str(item.get("memory") or "")
+        if max_chars and len(memory) > max_chars:
+            item["memory"] = memory[: max(0, max_chars - 1)].rstrip() + "…"
+            item["truncated"] = True
+        if compact:
+            item["metadata"] = _compact_metadata(item.get("metadata"))
+        size = len(str(item.get("memory") or "")) + len(
+            json.dumps(item.get("metadata") or {}, ensure_ascii=False, default=str)
+        )
+        if max_total and output and context_chars + size > max_total:
+            break
+        context_chars += size
+        output.append(item)
+    _related_memories(output, principal, include_related=bool(include.get("related")))
+    return {
+        "results": output,
+        "duplicates_removed": duplicates_removed,
+        "context_chars": context_chars,
+    }
+
+
+def _search_memories_core(
+    body: Dict[str, Any],
+    principal: Dict[str, Any],
+    *,
+    top_k: int,
+    threshold: Any,
+    explain: bool,
+    show_expired: bool,
+    include: Dict[str, Any],
+) -> Dict[str, Any]:
     query = str(body.get("query") or "").strip()
     if not query:
-        return {"results": []}
-    top_k = _clamp_limit(body.get("top_k") or body.get("limit") or 10, default=10, maximum=100)
-    threshold = body.get("threshold")
-    if threshold is not None:
-        try:
-            threshold = float(threshold)
-        except (TypeError, ValueError):
-            raise HTTPException(status_code=400, detail="threshold harus berupa angka.")
-        if threshold < 0 or threshold > 1:
-            raise HTTPException(status_code=400, detail="threshold harus di antara 0 dan 1.")
-    explain = bool(body.get("explain"))
-    show_expired = bool(body.get("show_expired"))
-
+        return {"results": [], "duplicates_removed": 0, "context_chars": 0}
     raw_filters = body.get("filters")
     filters: Dict[str, Any] = raw_filters if isinstance(raw_filters, dict) else {}
     scope_clauses: List[Dict[str, Any]] = []
     for key in ("user_id", "agent_id", "run_id", "app_id"):
         value = body.get(key)
         if isinstance(value, str) and value.strip():
+            if key in ("user_id", "app_id"):
+                _assert_principal_scope(principal, **{key: value.strip()})
             scope_clauses.append({key: value.strip()})
+    for key, value in _principal_constraints(principal).items():
+        scope_clauses.append({key: value})
     if scope_clauses:
         combined = [filters] + scope_clauses if filters else scope_clauses
         raw_combined: Dict[str, Any] = combined[0] if len(combined) == 1 else {"AND": combined}
@@ -914,8 +1420,7 @@ def _platform_search(body: Dict[str, Any]) -> Dict[str, Any]:
 
     dnf = _to_dnf(original_filters)
     if not dnf:
-        return {"results": []}
-
+        return {"results": [], "duplicates_removed": 0, "context_chars": 0}
     clauses: List[Dict[str, Any]] = []
     all_items_cache: Optional[List[Dict[str, Any]]] = None
     for clause in dnf:
@@ -923,10 +1428,9 @@ def _platform_search(body: Dict[str, Any]) -> Dict[str, Any]:
             clauses.append(clause)
         else:
             if all_items_cache is None:
-                all_items_cache = _upstream_all_memories()
+                all_items_cache = _read_all_memories()
             clauses.extend(_expand_clause_scope(clause, all_items_cache))
 
-    # dedupe klausa identik
     unique: List[Dict[str, Any]] = []
     seen: set[str] = set()
     for clause in clauses:
@@ -935,14 +1439,23 @@ def _platform_search(body: Dict[str, Any]) -> Dict[str, Any]:
             seen.add(sig)
             unique.append(clause)
     if not unique:
-        return {"results": []}
+        # Without an explicit entity filter the read model supplies the scope.
+        # If that read failed we must not pretend the search succeeded.
+        if _read_cache_error and _read_cache_source != "postgres":
+            raise HTTPException(
+                status_code=503,
+                detail=f"search_unavailable: {_read_cache_error}",
+                headers={"Retry-After": "5"},
+            )
+        return {"results": [], "duplicates_removed": 0, "context_chars": 0}
 
+    overfetch = min(100, max(top_k, top_k * 2 + 5))
     merged: Dict[str, Dict[str, Any]] = {}
     order: List[str] = []
     errors: List[HTTPException] = []
 
     def run(clause: Dict[str, Any]) -> List[Dict[str, Any]]:
-        return _search_once(clause, query, top_k, threshold, explain, show_expired)
+        return _search_once(clause, query, overfetch, threshold, explain, show_expired)
 
     if len(unique) == 1:
         batches = [run(unique[0])]
@@ -975,11 +1488,178 @@ def _platform_search(body: Dict[str, Any]) -> Dict[str, Any]:
                 order.append(mid)
 
     results = [merged[mid] for mid in order]
-    # Post-filter memakai filter asli (menegakkan NOT, metadata, OR, dsb.)
     if original_filters:
         results = [m for m in results if _matches(_flatten_memory(m), original_filters)]
     results.sort(key=lambda m: (_as_number(m.get("score")) or 0.0), reverse=True)
-    return {"results": results[:top_k]}
+    return _apply_search_postprocessing(
+        results,
+        top_k=top_k,
+        principal=principal,
+        body=body,
+        include=include,
+    )
+
+
+def _extract_scope_from_body(body: Dict[str, Any], principal: Dict[str, Any]) -> Dict[str, Optional[str]]:
+    user_id = body.get("user_id") if isinstance(body.get("user_id"), str) else None
+    app_id = body.get("app_id") if isinstance(body.get("app_id"), str) else None
+    if user_id:
+        _assert_principal_scope(principal, user_id=user_id)
+    if app_id:
+        _assert_principal_scope(principal, app_id=app_id)
+    constraints = _principal_constraints(principal)
+    return {
+        "user_id": (str(user_id).strip() if user_id else None) or constraints.get("user_id"),
+        "app_id": (str(app_id).strip() if app_id else None) or constraints.get("app_id"),
+    }
+
+
+def _platform_search(
+    body: Dict[str, Any],
+    *,
+    request: Optional[Request] = None,
+    principal: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    started = time.perf_counter()
+    principal = principal or (_principal(request) if request is not None else master_principal())
+    _enforce_scope(principal, "read")
+    query = str(body.get("query") or "").strip()
+    if not query:
+        return {"results": [], "count": 0, "search_time_ms": 0.0, "search_mode": "memories"}
+    top_k = _clamp_limit(body.get("top_k") or body.get("limit") or 10, default=10, maximum=100)
+    threshold = body.get("threshold")
+    if threshold is not None:
+        try:
+            threshold = float(threshold)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="threshold harus berupa angka.")
+        if threshold < 0 or threshold > 1:
+            raise HTTPException(status_code=400, detail="threshold harus di antara 0 dan 1.")
+    explain = bool(body.get("explain"))
+    show_expired = bool(body.get("show_expired"))
+    include = body.get("include") if isinstance(body.get("include"), dict) else {}
+    if bool(body.get("show_forgotten")):
+        include = {**include, "forgotten": True}
+    mode = str(body.get("search_mode") or body.get("searchMode") or "memories").strip().lower()
+    if mode in ("memory", "memories"):
+        mode = "memories"
+    elif mode in ("chunk", "chunks", "documents"):
+        mode = "chunks"
+    elif mode in ("hybrid", "all"):
+        mode = "hybrid"
+    else:
+        raise HTTPException(status_code=400, detail="search_mode must be memories, chunks, or hybrid")
+
+    if mode == "memories":
+        result = _search_memories_core(
+            body,
+            principal,
+            top_k=top_k,
+            threshold=threshold,
+            explain=explain,
+            show_expired=show_expired,
+            include=include,
+        )
+        elapsed = round((time.perf_counter() - started) * 1000.0, 1)
+        return {
+            **result,
+            "count": len(result["results"]),
+            "search_mode": "memories",
+            "search_time_ms": elapsed,
+        }
+
+    scope = _extract_scope_from_body(body, principal)
+    doc_ids = body.get("doc_ids") or body.get("document_ids")
+    if isinstance(doc_ids, str):
+        doc_ids = [doc_ids]
+    if not isinstance(doc_ids, list):
+        doc_ids = None
+    chunk_threshold = body.get("chunk_threshold")
+    if chunk_threshold is not None:
+        try:
+            chunk_threshold = float(chunk_threshold)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="chunk_threshold harus berupa angka.")
+        chunk_threshold = max(0.0, min(1.0, chunk_threshold))
+    elif mode == "chunks":
+        chunk_threshold = threshold
+    chunks = _documents.search_chunks(
+        query,
+        user_id=scope.get("user_id"),
+        app_id=scope.get("app_id"),
+        doc_ids=doc_ids,
+        top_k=max(top_k, min(20, top_k * 2)) if mode == "hybrid" else top_k,
+        threshold=chunk_threshold,
+    )
+    chunk_results = chunks.get("results") or []
+    warning = chunks.get("warning")
+    max_chars = body.get("max_chars")
+    try:
+        max_chars_val = int(max_chars) if max_chars is not None else 0
+    except (TypeError, ValueError):
+        max_chars_val = 0
+    if max_chars_val > 0:
+        for item in chunk_results:
+            content = str(item.get("chunk") or "")
+            if len(content) > max_chars_val:
+                item["chunk"] = content[: max(0, max_chars_val - 1)].rstrip() + "…"
+                item["content"] = item["chunk"]
+                item["truncated"] = True
+    if mode == "chunks":
+        elapsed = round((time.perf_counter() - started) * 1000.0, 1)
+        out = {
+            "results": chunk_results[:top_k],
+            "count": len(chunk_results[:top_k]),
+            "search_mode": "chunks",
+            "search_time_ms": elapsed,
+            "documents_matched": len(chunk_results),
+        }
+        if warning:
+            out["warning"] = warning
+        return out
+
+    memory_limit = max(top_k, min(20, top_k * 2))
+    memories = _search_memories_core(
+        body,
+        principal,
+        top_k=memory_limit,
+        threshold=threshold,
+        explain=explain,
+        show_expired=show_expired,
+        include=include,
+    )
+    memory_results = memories.get("results") or []
+    combined: Dict[str, Dict[str, Any]] = {}
+    for rank, item in enumerate(memory_results):
+        mid = str(item.get("id") or "")
+        if not mid:
+            continue
+        item = dict(item)
+        item.setdefault("type", "memory")
+        item["rrf_score"] = 1.0 / (60.0 + rank + 1)
+        combined[mid] = item
+    for rank, item in enumerate(chunk_results):
+        cid = str(item.get("id") or "")
+        if not cid:
+            continue
+        item = dict(item)
+        item["rrf_score"] = 1.0 / (60.0 + rank + 1)
+        combined[cid] = item
+    merged = sorted(combined.values(), key=lambda it: float(it.get("rrf_score") or 0.0), reverse=True)
+    elapsed = round((time.perf_counter() - started) * 1000.0, 1)
+    out = {
+        "results": merged[:top_k],
+        "count": len(merged[:top_k]),
+        "search_mode": "hybrid",
+        "search_time_ms": elapsed,
+        "memory_count": len(memory_results),
+        "chunk_count": len(chunk_results),
+        "duplicates_removed": memories.get("duplicates_removed", 0),
+        "context_chars": memories.get("context_chars", 0),
+    }
+    if warning:
+        out["warning"] = warning
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -994,11 +1674,29 @@ def health():
         upstream_ok = resp.status_code == 200
     except Exception:
         upstream_ok = False
+    try:
+        doc_stats = _documents.stats()
+    except Exception:
+        doc_stats = {"documents": 0, "chunks": 0}
     return {
         "status": "ok" if upstream_ok else "degraded",
         "backend": "mem0-oss-official",
         "version": "2.2.1",
+        "extensions_version": EXTENSIONS_VERSION,
         "upstream": upstream_ok,
+        "features": FEATURES,
+        "read_model": _read_model_health(),
+        "storage": {
+            "extension_backend": _ext_store.dialect,
+            "database": _ext_store.is_postgres,
+            "error": _ext_store.db_error,
+        },
+        "embedder": _embedder.health(),
+        "documents": doc_stats,
+        "dreaming": _dreaming.status() if _dreaming is not None else {
+            "enabled": ext_config.DREAMING_ENABLED,
+            "running": False,
+        },
     }
 
 
@@ -1026,12 +1724,26 @@ def event_status(event_id: str):
 
 
 @app.get("/v1/stats/", dependencies=[Depends(verify_auth)])
-def stats():
-    items = _upstream_all_memories()
+def stats(request: Request):
+    principal = _principal(request)
+    _enforce_scope(principal, "read")
+    items = _filter_principal_items(_read_all_memories(), principal)
+    ordered = _sort_by_time_desc(items)
     latest = None
-    if items:
-        latest = _sort_by_time_desc(items)[0].get("updated_at") or _sort_by_time_desc(items)[0].get("created_at")
+    if ordered:
+        latest = ordered[0].get("updated_at") or ordered[0].get("created_at")
     summary = _upstream_config_summary()
+    hidden = _relations.hidden_memory_ids()
+    try:
+        doc_stats = _documents.stats(
+            user_id=principal.get("user_id"), app_id=principal.get("app_id")
+        )
+    except Exception:
+        doc_stats = {"documents": 0, "chunks": 0}
+    relation_total = _ext_store.query_one("SELECT COUNT(*) AS n FROM {p}relations") or {}
+    review_pending = _ext_store.query_one(
+        "SELECT COUNT(*) AS n FROM {p}review_queue WHERE status = 'pending'"
+    ) or {}
     return {
         "total": len(items),
         "sampled": len(items),
@@ -1044,9 +1756,21 @@ def stats():
         "keys": 1,
         "backend": "mem0-oss-official",
         "version": "2.2.1",
+        "extensions_version": EXTENSIONS_VERSION,
         "collection": summary.get("collection") or "memories",
-        "embedder": summary.get("embedder_model") or "models/gemini-embedding-001",
-        "embedding_dims": summary.get("embedding_dims") or 768,
+        "embedder": summary.get("embedder_model") or "Qwen3-Embedding-0.6B",
+        "embedding_dims": summary.get("embedding_dims") or ext_config.EMBED_DIMS,
+        "read_model": _read_model_health(),
+        "storage": {
+            "extension_backend": _ext_store.dialect,
+            "database": _ext_store.is_postgres,
+        },
+        "documents": doc_stats.get("documents", 0),
+        "chunks": doc_stats.get("chunks", 0),
+        "relations": int(relation_total.get("n") or 0),
+        "review_pending": int(review_pending.get("n") or 0),
+        "superseded": len(hidden),
+        "features": FEATURES,
     }
 
 
@@ -1080,6 +1804,8 @@ def request_logs(limit: int = Query(50, ge=1, le=200)):
 @app.post("/v3/memories/add/", dependencies=[Depends(verify_auth)])
 @app.post("/v1/memories/", dependencies=[Depends(verify_auth)])
 def add_memories(body: Dict[str, Any], request: Request):
+    principal = _principal(request)
+    _enforce_scope(principal, "write")
     messages = body.get("messages")
     if messages is None and isinstance(body.get("text"), str):
         messages = body["text"]
@@ -1105,6 +1831,8 @@ def add_memories(body: Dict[str, Any], request: Request):
         raise HTTPException(status_code=400, detail="messages is required")
 
     raw_scope = _extract_scope(body)
+    if not raw_scope and principal.get("user_id"):
+        raw_scope = {"user_id": str(principal["user_id"])}
     if not raw_scope:
         raise HTTPException(status_code=400, detail="One of user_id, agent_id, run_id is required")
 
@@ -1120,7 +1848,9 @@ def add_memories(body: Dict[str, Any], request: Request):
     # Normalisasi scope: user -> nama orang, app -> nama proyek, agent -> harness,
     # run -> label pekerjaan. ID sesi asli tetap disimpan di metadata.session_id.
     raw_app = metadata.get("app_id")
-    app_id = _alias_app(raw_app) if isinstance(raw_app, str) and raw_app.strip() else WORKSPACE_APP_ID
+    app_id = _alias_app(raw_app) if isinstance(raw_app, str) and raw_app.strip() else (
+        str(principal["app_id"]) if principal.get("app_id") else WORKSPACE_APP_ID
+    )
     harness = _harness_from_request(request, metadata, body)
 
     existing_session = metadata.get("session_id") if isinstance(metadata.get("session_id"), str) else ""
@@ -1140,8 +1870,15 @@ def add_memories(body: Dict[str, Any], request: Request):
     raw_user = raw_scope.get("user_id")
     if raw_user:
         scope["user_id"] = str(_alias_user(raw_user))
+    elif principal.get("user_id"):
+        scope["user_id"] = str(principal["user_id"])
     scope["agent_id"] = _canonical_agent_id(raw_scope.get("agent_id"), harness)
     scope["run_id"] = run_id
+    _assert_principal_scope(
+        principal,
+        user_id=scope.get("user_id"),
+        app_id=app_id,
+    )
 
     for key in ("user_id", "agent_id", "run_id", "app_id", "session_id"):
         metadata.pop(key, None)
@@ -1157,6 +1894,7 @@ def add_memories(body: Dict[str, Any], request: Request):
     prompt = "\n\n".join(parts) if parts else body.get("prompt")
     if not isinstance(prompt, str) or not prompt.strip():
         prompt = None
+    prompt = _context.build_prompt(prompt, scope.get("user_id"), app_id)
 
     payload: Dict[str, Any] = {"messages": clean_messages}
     payload.update(scope)
@@ -1201,6 +1939,7 @@ def add_memories(body: Dict[str, Any], request: Request):
                 if model_used:
                     event_payload["model_used"] = model_used
                 _set_event(event_id, event_payload)
+                _post_add_relations(result_list, scope, metadata)
             except HTTPException as exc:
                 _set_event(
                     event_id,
@@ -1232,6 +1971,7 @@ def add_memories(body: Dict[str, Any], request: Request):
     results = res.get("results", []) if isinstance(res, dict) else (res if isinstance(res, list) else [])
     result_list = results if isinstance(results, list) else []
     _remember_event(event_id, result_list)
+    _post_add_relations(result_list, scope, metadata)
     out = {
         "event_id": event_id,
         "status": "SUCCEEDED",
@@ -1245,8 +1985,8 @@ def add_memories(body: Dict[str, Any], request: Request):
 @app.post("/v3/memories/search/", dependencies=[Depends(verify_auth)])
 @app.post("/v2/memories/search/", dependencies=[Depends(verify_auth)])
 @app.post("/v1/memories/search/", dependencies=[Depends(verify_auth)])
-def search_memories(body: Dict[str, Any]):
-    return _platform_search(body)
+def search_memories(body: Dict[str, Any], request: Request):
+    return _platform_search(body, request=request)
 
 
 @app.post("/search")
@@ -1258,14 +1998,15 @@ async def search_memories_compat(request: Request):
       agar endpoint REST `/search` resmi tetap berfungsi lewat gateway publik.
     """
     token = _request_api_token(request)
-    if token and hmac.compare_digest(token, API_TOKEN):
+    principal = _keys.authenticate(token) if token else None
+    if principal is not None:
         try:
             body = await request.json()
         except Exception:
             raise HTTPException(status_code=400, detail="Invalid JSON body")
         if not isinstance(body, dict):
             raise HTTPException(status_code=422, detail="JSON object body required")
-        return _platform_search(body)
+        return _platform_search(body, principal=principal)
     return await official_passthrough("search", request)
 
 
@@ -1273,7 +2014,15 @@ async def search_memories_compat(request: Request):
 @app.post("/v2/memories/", dependencies=[Depends(verify_auth)])
 @app.get("/v1/memories/", dependencies=[Depends(verify_auth)])
 def list_memories(request: Request, body: Optional[Dict[str, Any]] = Body(default=None)):
+    principal = _principal(request)
+    _enforce_scope(principal, "read")
     b = body if isinstance(body, dict) else {}
+    for key in ("user_id", "app_id"):
+        value = b.get(key)
+        if not (isinstance(value, str) and value.strip()):
+            value = request.query_params.get(key)
+        if isinstance(value, str) and value.strip():
+            _assert_principal_scope(principal, **{key: value.strip()})
     filters: Dict[str, Any] = b.get("filters") if isinstance(b.get("filters"), dict) else {}
     for key in ("user_id", "agent_id", "run_id", "app_id"):
         if not filters.get(key) and isinstance(b.get(key), str) and b[key].strip():
@@ -1281,6 +2030,8 @@ def list_memories(request: Request, body: Optional[Dict[str, Any]] = Body(defaul
         value = request.query_params.get(key)
         if isinstance(value, str) and value.strip():
             filters = {"AND": [filters, {key: value.strip()}]} if filters else {key: value.strip()}
+    for key, value in _principal_constraints(principal).items():
+        filters = {"AND": [filters, {key: value}]} if filters else {key: value}
     if filters:
         filters = _canonicalize_filters(filters)
 
@@ -1303,12 +2054,24 @@ def list_memories(request: Request, body: Optional[Dict[str, Any]] = Body(defaul
         maximum=1000,
     )
 
-    all_items = _upstream_all_memories()
+    all_items = _read_all_memories()
     if filters:
         matched = [m for m in all_items if _matches(_flatten_memory(m), filters)]
     else:
         matched = all_items
-    matched = _sort_by_time_desc(matched)
+    matched = _filter_principal_items(matched, principal)
+    sort_raw = str(request.query_params.get("sort") or b.get("sort") or "updated_at:desc")
+    field, _, direction = sort_raw.partition(":")
+    field = field.strip() or "updated_at"
+    direction = direction.strip().lower() or "desc"
+    if field not in ("created_at", "updated_at", "memory", "id"):
+        raise HTTPException(status_code=400, detail="sort field must be created_at, updated_at, memory, or id")
+    if direction not in ("asc", "desc"):
+        raise HTTPException(status_code=400, detail="sort direction must be asc or desc")
+    matched.sort(
+        key=lambda m: str(m.get(field) or ""),
+        reverse=(direction == "desc"),
+    )
     total = len(matched)
     if page_size is not None:
         start = (page - 1) * page_size
@@ -1332,21 +2095,25 @@ def list_memories(request: Request, body: Optional[Dict[str, Any]] = Body(defaul
 
 
 @app.get("/v1/memories/{memory_id}/", dependencies=[Depends(verify_auth)])
-def get_memory(memory_id: str):
-    res = _upstream("GET", f"/memories/{memory_id}")
-    if res is None or res == {}:
-        raise HTTPException(status_code=404, detail="Memory not found")
-    return _normalize_memory(res)
+def get_memory(memory_id: str, request: Request):
+    _enforce_scope(_principal(request), "read")
+    return _accessible_memory(memory_id, _principal(request))
 
 
 @app.get("/v1/memories/{memory_id}/history/", dependencies=[Depends(verify_auth)])
 @app.get("/v1/memories/{memory_id}/history", dependencies=[Depends(verify_auth)])
-def memory_history(memory_id: str):
+def memory_history(memory_id: str, request: Request):
+    principal = _principal(request)
+    _enforce_scope(principal, "read")
+    _accessible_memory(memory_id, principal)
     return _upstream("GET", f"/memories/{memory_id}/history")
 
 
 @app.put("/v1/memories/{memory_id}/", dependencies=[Depends(verify_auth)])
-def update_memory(memory_id: str, body: Dict[str, Any]):
+def update_memory(memory_id: str, body: Dict[str, Any], request: Request):
+    principal = _principal(request)
+    _enforce_scope(principal, "write")
+    _accessible_memory(memory_id, principal)
     payload: Dict[str, Any] = {}
     text = body.get("text") if body.get("text") is not None else body.get("memory")
     if text is None:
@@ -1359,23 +2126,42 @@ def update_memory(memory_id: str, body: Dict[str, Any]):
         md = dict(body["metadata"])
         if isinstance(md.get("app_id"), str) and md["app_id"].strip():
             md["app_id"] = _alias_app(md["app_id"])
+            _assert_principal_scope(principal, app_id=md["app_id"])
+        if isinstance(md.get("user_id"), str) and md["user_id"].strip():
+            _assert_principal_scope(principal, user_id=str(_alias_user(md["user_id"])))
         payload["metadata"] = md
     if "expiration_date" in body:
         payload["expiration_date"] = body.get("expiration_date")
     if not payload:
         raise HTTPException(status_code=400, detail="At least one of text, metadata, or expiration_date is required")
-    return _upstream("PUT", f"/memories/{memory_id}", json_body=payload)
+    result = _upstream("PUT", f"/memories/{memory_id}", json_body=payload)
+    _invalidate_read_cache()
+    audit(
+        _ext_store,
+        principal.get("id") or "master",
+        "update_memory",
+        memory_id,
+        {"fields": sorted(payload.keys())},
+    )
+    return result
 
 
 @app.delete("/v1/memories/{memory_id}/", dependencies=[Depends(verify_auth)])
-def delete_memory(memory_id: str):
+def delete_memory(memory_id: str, request: Request):
+    principal = _principal(request)
+    _enforce_scope(principal, "delete")
+    _accessible_memory(memory_id, principal)
     res = _upstream("DELETE", f"/memories/{memory_id}")
+    _invalidate_read_cache()
+    audit(_ext_store, principal.get("id") or "master", "delete_memory", memory_id, {})
     message = res.get("message") if isinstance(res, dict) else None
     return {"message": message or "Memory deleted successfully"}
 
 
 @app.delete("/v1/memories/", dependencies=[Depends(verify_auth)])
 def delete_all_memories(request: Request):
+    principal = _principal(request)
+    _enforce_scope(principal, "delete")
     params: Dict[str, str] = {}
     for key in ("user_id", "agent_id", "run_id"):
         value = request.query_params.get(key)
@@ -1386,36 +2172,80 @@ def delete_all_memories(request: Request):
             elif key == "agent_id":
                 value = AGENT_ID_ALIASES.get(value, value)
             params[key] = value
-    if not params:
-        raise HTTPException(status_code=400, detail="One of user_id, agent_id, run_id is required")
+    app_filter = request.query_params.get("app_id")
+    app_filter = _alias_app(app_filter.strip()) if isinstance(app_filter, str) and app_filter.strip() else None
+    scoped_app = principal.get("app_id")
+    if scoped_app:
+        _assert_principal_scope(principal, app_id=app_filter or scoped_app)
+        app_filter = scoped_app
+    if not params and not app_filter:
+        raise HTTPException(status_code=400, detail="One of user_id, agent_id, run_id, app_id is required")
+    if app_filter or (not principal.get("master") and principal.get("app_id")):
+        items = _filter_principal_items(_read_all_memories(), principal)
+        victims: List[str] = []
+        for item in items:
+            md = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+            if app_filter and str(md.get("app_id") or item.get("app_id") or "") != app_filter:
+                continue
+            if params.get("user_id") and str(item.get("user_id") or "") != params["user_id"]:
+                continue
+            if params.get("agent_id") and str(item.get("agent_id") or "") != params["agent_id"]:
+                continue
+            if params.get("run_id") and str(item.get("run_id") or "") != params["run_id"]:
+                continue
+            if item.get("id"):
+                victims.append(str(item["id"]))
+        deleted = 0
+        for mid in victims:
+            try:
+                _upstream("DELETE", f"/memories/{mid}")
+                deleted += 1
+            except HTTPException:
+                continue
+        _invalidate_read_cache()
+        audit(_ext_store, principal.get("id") or "master", "bulk_delete", app_filter or "scope", {"deleted": deleted})
+        return {"message": "Memories deleted successfully", "deleted": deleted}
     _upstream("DELETE", "/memories", params=params)
+    _invalidate_read_cache()
+    audit(_ext_store, principal.get("id") or "master", "bulk_delete", json.dumps(params, ensure_ascii=False), {})
     return {"message": "Memories deleted successfully"}
 
 
 @app.get("/v1/entities/", dependencies=[Depends(verify_auth)])
 @app.get("/v2/entities/", dependencies=[Depends(verify_auth)])
 def list_entities(request: Request):
-    res = _upstream("GET", "/entities")
-    raw = res if isinstance(res, list) else (res.get("results") if isinstance(res, dict) else [])
-    results: List[Dict[str, Any]] = []
-    for item in raw or []:
-        if not isinstance(item, dict):
-            continue
-        entity_id = item.get("id")
-        if not entity_id:
-            continue
-        total_memories = item.get("total_memories")
-        results.append(
-            {
-                "id": entity_id,
-                "name": entity_id,
-                "type": item.get("type"),
-                "total_memories": total_memories,
-                "totalMemories": total_memories,
-                "created_at": item.get("created_at"),
-                "updated_at": item.get("updated_at"),
-            }
-        )
+    principal = _principal(request)
+    _enforce_scope(principal, "read")
+    items = _filter_principal_items(_read_all_memories(), principal)
+    grouped: Dict[tuple, Dict[str, Any]] = {}
+    for item in items:
+        md = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+        for etype, key in (("user", "user_id"), ("agent", "agent_id"), ("app", "app_id"), ("run", "run_id")):
+            value = item.get(key) or md.get(key)
+            if not value:
+                continue
+            key_tuple = (etype, str(value))
+            if key_tuple not in grouped:
+                grouped[key_tuple] = {
+                    "id": str(value),
+                    "name": str(value),
+                    "type": etype,
+                    "total_memories": 0,
+                    "totalMemories": 0,
+                    "created_at": item.get("created_at"),
+                    "updated_at": item.get("updated_at"),
+                }
+            entry = grouped[key_tuple]
+            entry["total_memories"] += 1
+            entry["totalMemories"] = entry["total_memories"]
+            for stamp_key in ("created_at", "updated_at"):
+                stamp = item.get(stamp_key)
+                if not stamp:
+                    continue
+                old = entry.get(stamp_key)
+                if not old or str(stamp) > str(old):
+                    entry[stamp_key] = stamp
+    results = sorted(grouped.values(), key=lambda e: (-int(e["total_memories"]), e["type"], e["id"]))
     total = len(results)
     raw_page = request.query_params.get("page")
     try:
@@ -1439,7 +2269,9 @@ def list_entities(request: Request):
 
 @app.delete("/v1/entities/{entity_type}/{entity_id}/", dependencies=[Depends(verify_auth)])
 @app.delete("/v2/entities/{entity_type}/{entity_id}/", dependencies=[Depends(verify_auth)])
-def delete_entity(entity_type: str, entity_id: str):
+def delete_entity(entity_type: str, entity_id: str, request: Request):
+    principal = _principal(request)
+    _enforce_scope(principal, "delete")
     etype = entity_type.strip().lower()
     eid = entity_id.strip()
     if not eid:
@@ -1450,19 +2282,28 @@ def delete_entity(entity_type: str, entity_id: str):
         eid = str(_alias_user(eid))
     elif etype == "agent":
         eid = AGENT_ID_ALIASES.get(eid, eid)
+    if not principal.get("master") and etype != "app":
+        raise HTTPException(status_code=403, detail="Only the master key can delete user/agent/run entities")
     if etype == "app":
-        # Server resmi tidak memodelkan app_id sebagai entity; hapus memori ber-metadata app_id tsb.
-        items = _upstream_all_memories()
+        _assert_principal_scope(principal, app_id=eid)
+        items = _filter_principal_items(_read_all_memories(), principal)
         victims = [
             m
             for m in items
-            if str(((m.get("metadata") or {}).get("app_id")) or "") == eid
+            if str(((m.get("metadata") or {}).get("app_id")) or m.get("app_id") or "") == eid
         ]
+        deleted = 0
         for victim in victims:
             mid = victim.get("id")
             if mid:
-                _upstream("DELETE", f"/memories/{mid}")
-        return {"message": "Entity deleted", "deleted": len(victims)}
+                try:
+                    _upstream("DELETE", f"/memories/{mid}")
+                    deleted += 1
+                except HTTPException:
+                    continue
+        _invalidate_read_cache()
+        audit(_ext_store, principal.get("id") or "master", "delete_entity", f"app:{eid}", {"deleted": deleted})
+        return {"message": "Entity deleted", "deleted": deleted}
     if etype not in ("user", "agent", "run"):
         raise HTTPException(
             status_code=400,
@@ -1473,7 +2314,628 @@ def delete_entity(entity_type: str, entity_id: str):
     except HTTPException as exc:
         if exc.status_code != 404:
             raise
+    _invalidate_read_cache()
+    audit(_ext_store, principal.get("id") or "master", "delete_entity", f"{etype}:{eid}", {})
     return {"message": "Entity deleted"}
+
+
+# ---------------------------------------------------------------------------
+# Extended memory intelligence API (context, profile, documents, relations,
+# review, semantic forget, scoped keys, audit, graph)
+# ---------------------------------------------------------------------------
+
+def _doc_scope(
+    principal: Dict[str, Any],
+    *,
+    user_id: Optional[str] = None,
+    app_id: Optional[str] = None,
+) -> tuple[Optional[str], Optional[str]]:
+    constraints = _principal_constraints(principal)
+    requested_user = str(user_id).strip() if isinstance(user_id, str) and user_id.strip() else None
+    requested_app = str(app_id).strip() if isinstance(app_id, str) and app_id.strip() else None
+    if requested_user:
+        _assert_principal_scope(principal, user_id=requested_user)
+    if requested_app:
+        _assert_principal_scope(principal, app_id=requested_app)
+    return requested_user or constraints.get("user_id"), requested_app or constraints.get("app_id")
+
+
+@app.get("/v1/context/", dependencies=[Depends(verify_auth)])
+def get_context(request: Request):
+    principal = _principal(request)
+    _enforce_scope(principal, "read")
+    return _context.list_all()
+
+
+@app.put("/v1/context/org/", dependencies=[Depends(verify_auth)])
+@app.put("/v1/context/org", dependencies=[Depends(verify_auth)])
+def put_context_org(body: Dict[str, Any], request: Request):
+    principal = _principal(request)
+    _require_admin(principal)
+    try:
+        return _context.set_org(body.get("text") if isinstance(body, dict) else None)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.put("/v1/context/scope/", dependencies=[Depends(verify_auth)])
+@app.put("/v1/context/scope", dependencies=[Depends(verify_auth)])
+def put_context_scope(body: Dict[str, Any], request: Request):
+    principal = _principal(request)
+    _require_admin(principal)
+    user_id = body.get("user_id") if isinstance(body.get("user_id"), str) else None
+    app_id = body.get("app_id") if isinstance(body.get("app_id"), str) else None
+    if not user_id or not app_id:
+        raise HTTPException(status_code=400, detail="user_id and app_id are required")
+    _assert_principal_scope(principal, user_id=user_id, app_id=app_id)
+    try:
+        return _context.set_scope(user_id, app_id, body.get("text"))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.delete("/v1/context/scope/", dependencies=[Depends(verify_auth)])
+def delete_context_scope(request: Request):
+    principal = _principal(request)
+    _require_admin(principal)
+    user_id = request.query_params.get("user_id")
+    app_id = request.query_params.get("app_id")
+    if not user_id or not app_id:
+        raise HTTPException(status_code=400, detail="user_id and app_id are required")
+    _assert_principal_scope(principal, user_id=user_id, app_id=app_id)
+    removed = _context.delete_scope(user_id, app_id)
+    return {"deleted": removed, "user_id": user_id, "app_id": app_id}
+
+
+def _build_profile_for(
+    principal: Dict[str, Any],
+    *,
+    user_id: str,
+    app_id: Optional[str],
+    buckets: Optional[List[str]],
+    limit: int,
+    days: int,
+    refresh: bool,
+) -> Dict[str, Any]:
+    key = json.dumps(
+        {
+            "principal": principal.get("id"),
+            "user_id": user_id,
+            "app_id": app_id,
+            "buckets": buckets or [],
+            "limit": limit,
+            "days": days,
+        },
+        sort_keys=True,
+    )
+    now = time.monotonic()
+    with _profile_cache_lock:
+        cached = _profile_cache.get(key)
+        if cached and not refresh and now - cached["at"] < ext_config.PROFILE_CACHE_TTL:
+            payload = dict(cached["payload"])
+            payload["cached"] = True
+            return payload
+    items = _filter_principal_items(_read_all_memories(), principal)
+    hidden = _relations.hidden_memory_ids()
+    payload = build_profile(
+        items,
+        hidden,
+        user_id=user_id,
+        app_id=app_id,
+        buckets=buckets,
+        limit=limit,
+        days=days,
+    )
+    payload["cached"] = False
+    payload["read_model"] = _read_model_health()
+    with _profile_cache_lock:
+        _profile_cache[key] = {"at": now, "payload": payload}
+    return payload
+
+
+@app.post("/v1/profile/", dependencies=[Depends(verify_auth)])
+def profile_post(body: Dict[str, Any], request: Request):
+    principal = _principal(request)
+    _enforce_scope(principal, "read")
+    b = body if isinstance(body, dict) else {}
+    requested_user = b.get("user_id") if isinstance(b.get("user_id"), str) else None
+    requested_app = b.get("app_id") if isinstance(b.get("app_id"), str) else None
+    user_id = (requested_user or principal.get("user_id") or ext_config.DEFAULT_USER_ID).strip()
+    app_id = (requested_app or principal.get("app_id") or "").strip() or None
+    _assert_principal_scope(principal, user_id=user_id, app_id=app_id)
+    raw_buckets = b.get("buckets")
+    buckets = None
+    if isinstance(raw_buckets, list):
+        buckets = [str(x) for x in raw_buckets if str(x).strip()]
+    elif isinstance(raw_buckets, str):
+        buckets = [x.strip() for x in raw_buckets.split(",") if x.strip()]
+    try:
+        limit = max(1, min(50, int(b.get("limit") or 12)))
+        days = max(1, min(365, int(b.get("days") or 14)))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="limit and days must be integers")
+    return _build_profile_for(
+        principal,
+        user_id=user_id,
+        app_id=app_id,
+        buckets=buckets,
+        limit=limit,
+        days=days,
+        refresh=bool(b.get("refresh")),
+    )
+
+
+@app.get("/v1/profile/", dependencies=[Depends(verify_auth)])
+def profile_get(
+    request: Request,
+    user_id: Optional[str] = Query(None),
+    app_id: Optional[str] = Query(None),
+    limit: int = Query(12, ge=1, le=50),
+    days: int = Query(14, ge=1, le=365),
+    buckets: Optional[str] = Query(None),
+    refresh: bool = Query(False),
+):
+    principal = _principal(request)
+    _enforce_scope(principal, "read")
+    resolved_user = (user_id or principal.get("user_id") or ext_config.DEFAULT_USER_ID).strip()
+    resolved_app = (app_id or principal.get("app_id") or "").strip() or None
+    _assert_principal_scope(principal, user_id=resolved_user, app_id=resolved_app)
+    bucket_list = [x.strip() for x in buckets.split(",") if x.strip()] if buckets else None
+    return _build_profile_for(
+        principal,
+        user_id=resolved_user,
+        app_id=resolved_app,
+        buckets=bucket_list,
+        limit=limit,
+        days=days,
+        refresh=refresh,
+    )
+
+
+@app.post("/v1/documents/", dependencies=[Depends(verify_auth)])
+def create_document(body: Dict[str, Any], request: Request):
+    principal = _principal(request)
+    _enforce_scope(principal, "write")
+    user_id, app_id = _doc_scope(
+        principal,
+        user_id=body.get("user_id") if isinstance(body, dict) else None,
+        app_id=body.get("app_id") if isinstance(body, dict) else None,
+    )
+    try:
+        result = _documents.create_document(
+            body,
+            fixed_user_id=user_id or ext_config.DEFAULT_USER_ID,
+            fixed_app_id=app_id or ext_config.DEFAULT_APP_ID,
+        )
+    except DocumentError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message)
+    audit(
+        _ext_store,
+        principal.get("id") or "master",
+        "create_document",
+        result.get("doc_id") or "",
+        {"chunks": result.get("chunk_count"), "title": result.get("title"), "status": result.get("status")},
+    )
+    return result
+
+
+@app.get("/v1/documents/", dependencies=[Depends(verify_auth)])
+def list_documents(
+    request: Request,
+    user_id: Optional[str] = Query(None),
+    app_id: Optional[str] = Query(None),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(50, ge=1, le=100),
+    q: str = Query(""),
+):
+    principal = _principal(request)
+    _enforce_scope(principal, "read")
+    resolved_user, resolved_app = _doc_scope(principal, user_id=user_id, app_id=app_id)
+    return _documents.list_documents(
+        user_id=resolved_user,
+        app_id=resolved_app,
+        page=page,
+        page_size=page_size,
+        query=q,
+    )
+
+
+@app.post("/v1/documents/search/", dependencies=[Depends(verify_auth)])
+def search_documents(body: Dict[str, Any], request: Request):
+    principal = _principal(request)
+    _enforce_scope(principal, "read")
+    query = str(body.get("query") or "").strip()
+    if not query:
+        raise HTTPException(status_code=400, detail="query is required")
+    user_id, app_id = _doc_scope(
+        principal,
+        user_id=body.get("user_id") if isinstance(body, dict) else None,
+        app_id=body.get("app_id") if isinstance(body, dict) else None,
+    )
+    try:
+        top_k = max(1, min(100, int(body.get("top_k") or body.get("limit") or 10)))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="top_k must be an integer")
+    threshold = body.get("threshold")
+    if threshold is not None:
+        try:
+            threshold = max(0.0, min(1.0, float(threshold)))
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="threshold must be a number")
+    doc_ids = body.get("doc_ids") or body.get("document_ids")
+    if isinstance(doc_ids, str):
+        doc_ids = [doc_ids]
+    if not isinstance(doc_ids, list):
+        doc_ids = None
+    result = _documents.search_chunks(
+        query,
+        user_id=user_id,
+        app_id=app_id,
+        doc_ids=doc_ids,
+        top_k=top_k,
+        threshold=threshold,
+    )
+    result.update({"query": query, "count": len(result.get("results") or []), "search_mode": "chunks"})
+    return result
+
+
+@app.get("/v1/documents/{doc_id}/", dependencies=[Depends(verify_auth)])
+def get_document(doc_id: str, request: Request, include_chunks: bool = Query(True)):
+    principal = _principal(request)
+    _enforce_scope(principal, "read")
+    user_id, app_id = _doc_scope(principal)
+    item = _documents.get_document(doc_id, user_id=user_id, app_id=app_id, include_chunks=include_chunks)
+    if not item:
+        raise HTTPException(status_code=404, detail="Document not found")
+    return item
+
+
+@app.delete("/v1/documents/{doc_id}/", dependencies=[Depends(verify_auth)])
+def delete_document(doc_id: str, request: Request):
+    principal = _principal(request)
+    _enforce_scope(principal, "delete")
+    user_id, app_id = _doc_scope(principal)
+    if not _documents.delete_document(doc_id, user_id=user_id, app_id=app_id):
+        raise HTTPException(status_code=404, detail="Document not found")
+    audit(_ext_store, principal.get("id") or "master", "delete_document", doc_id, {})
+    return {"message": "Document deleted", "doc_id": doc_id}
+
+
+@app.post("/v1/forget/preview/", dependencies=[Depends(verify_auth)])
+def forget_preview(body: Dict[str, Any], request: Request):
+    principal = _principal(request)
+    _enforce_scope(principal, "read")
+    query = str(body.get("query") or "").strip()
+    if not query:
+        raise HTTPException(status_code=400, detail="query is required")
+    try:
+        limit = max(1, min(50, int(body.get("limit") or body.get("top_k") or 10)))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="limit must be an integer")
+    user_id, app_id = _doc_scope(
+        principal,
+        user_id=body.get("user_id") if isinstance(body, dict) else None,
+        app_id=body.get("app_id") if isinstance(body, dict) else None,
+    )
+    agent_id = body.get("agent_id") if isinstance(body.get("agent_id"), str) else None
+    search_body: Dict[str, Any] = {
+        "query": query,
+        "top_k": limit,
+        "threshold": body.get("threshold"),
+        "search_mode": "memories",
+        "dedupe": True,
+        "include": {"forgotten": False},
+    }
+    if user_id:
+        search_body["user_id"] = user_id
+    if app_id:
+        search_body["app_id"] = app_id
+    if agent_id:
+        search_body["agent_id"] = agent_id
+    result = _platform_search(search_body, principal=principal)
+    candidates = [item for item in result.get("results") or [] if isinstance(item, dict)]
+    preview = _relations.create_forget_preview(
+        owner_id=str(principal.get("id") or "master"),
+        query=query,
+        user_id=user_id,
+        app_id=app_id,
+        agent_id=agent_id,
+        candidates=candidates,
+        ttl_seconds=int(body.get("ttl_seconds") or 900),
+    )
+    preview["search_time_ms"] = result.get("search_time_ms")
+    return preview
+
+
+@app.post("/v1/forget/execute/", dependencies=[Depends(verify_auth)])
+def forget_execute(body: Dict[str, Any], request: Request):
+    principal = _principal(request)
+    _enforce_scope(principal, "delete")
+    token = str(body.get("token") or "").strip()
+    if not token:
+        raise HTTPException(status_code=400, detail="token is required (create a preview first)")
+    if body.get("confirm") is not True:
+        raise HTTPException(status_code=400, detail="confirm must be true")
+    preview = _relations.get_forget_preview(token)
+    if not preview:
+        raise HTTPException(status_code=404, detail="Forget preview not found")
+    if preview.get("used_at"):
+        raise HTTPException(status_code=409, detail="Forget preview was already used")
+    try:
+        exp_dt = datetime.fromisoformat(str(preview.get("expires_at")))
+        if exp_dt.tzinfo is None:
+            exp_dt = exp_dt.replace(tzinfo=timezone.utc)
+        if datetime.now(timezone.utc) > exp_dt:
+            raise HTTPException(status_code=410, detail="Forget preview expired; create a new preview")
+    except ValueError:
+        raise HTTPException(status_code=410, detail="Forget preview has an invalid expiry")
+    if not principal.get("master") and str(preview.get("owner_id") or "") != str(principal.get("id") or ""):
+        raise HTTPException(status_code=403, detail="Forget preview belongs to another key")
+    candidates = {str(c.get("id")): c for c in (preview.get("candidates") or []) if c.get("id")}
+    requested = body.get("ids")
+    if requested is not None:
+        if not isinstance(requested, list) or not requested:
+            raise HTTPException(status_code=400, detail="ids must be a non-empty list")
+        ids = [str(x) for x in requested]
+        outside = [x for x in ids if x not in candidates]
+        if outside:
+            raise HTTPException(status_code=403, detail="Some ids are outside this preview")
+    else:
+        ids = list(candidates.keys())
+    ids = list(dict.fromkeys(ids))[:50]
+    if not ids:
+        raise HTTPException(status_code=400, detail="Preview has no candidates")
+    deleted: List[str] = []
+    errors: List[Dict[str, str]] = []
+    for mid in ids:
+        try:
+            item = _accessible_memory(mid, principal)
+            preview_user = preview.get("user_id")
+            preview_app = preview.get("app_id")
+            md = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+            if preview_user and str(item.get("user_id") or md.get("user_id") or "") != str(preview_user):
+                raise HTTPException(status_code=403, detail="Memory is outside the preview scope")
+            if preview_app and str(md.get("app_id") or item.get("app_id") or "") != str(preview_app):
+                raise HTTPException(status_code=403, detail="Memory is outside the preview scope")
+            _upstream("DELETE", f"/memories/{mid}")
+            deleted.append(mid)
+        except HTTPException as exc:
+            errors.append({"id": mid, "error": _sanitize_detail(exc.detail)})
+    _relations.mark_forget_preview_used(token)
+    _invalidate_read_cache()
+    audit(
+        _ext_store,
+        principal.get("id") or "master",
+        "semantic_forget",
+        token,
+        {"deleted": len(deleted), "errors": len(errors), "query": preview.get("query")},
+    )
+    return {
+        "deleted": len(deleted),
+        "deleted_ids": deleted,
+        "errors": errors,
+        "dry_run": False,
+        "token": token,
+    }
+
+
+@app.get("/v1/relations/", dependencies=[Depends(verify_auth)])
+def relations_list(
+    request: Request,
+    status: Optional[str] = Query(None),
+    relation: Optional[str] = Query(None),
+    memory_id: Optional[str] = Query(None),
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+):
+    principal = _principal(request)
+    _require_admin(principal)
+    return _relations.list_relations(
+        status=status, relation=relation, memory_id=memory_id, limit=limit, offset=offset
+    )
+
+
+@app.get("/v1/memories/{memory_id}/relations/", dependencies=[Depends(verify_auth)])
+def memory_relations(memory_id: str, request: Request):
+    principal = _principal(request)
+    _enforce_scope(principal, "read")
+    _accessible_memory(memory_id, principal)
+    out: List[Dict[str, Any]] = []
+    for rel in _relations.relations_for(memory_id):
+        other = _find_memory(str(rel.get("memory_id") or ""))
+        if other:
+            try:
+                _assert_memory_access(principal, other)
+            except HTTPException:
+                continue
+            rel = dict(rel)
+            rel["memory"] = str(other.get("memory") or "")[:300]
+            out.append(rel)
+        else:
+            out.append(rel)
+    return {"memory_id": memory_id, "count": len(out), "relations": out}
+
+
+@app.post("/v1/relations/{relation_id}/review/", dependencies=[Depends(verify_auth)])
+def review_relation(relation_id: str, body: Dict[str, Any], request: Request):
+    principal = _principal(request)
+    _require_admin(principal)
+    action = str(body.get("action") or "").strip().lower()
+    try:
+        rel = _relations.set_relation_status(relation_id, action, str(principal.get("id") or "master"))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if not rel:
+        raise HTTPException(status_code=404, detail="Relation not found")
+    _invalidate_read_cache()
+    return rel
+
+
+@app.get("/v1/review/", dependencies=[Depends(verify_auth)])
+def review_list(
+    request: Request,
+    status: str = Query("pending"),
+    kind: Optional[str] = Query(None),
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+):
+    principal = _principal(request)
+    _require_admin(principal)
+    return _relations.list_review(status=status, kind=kind, limit=limit, offset=offset)
+
+
+@app.post("/v1/review/{review_id}/", dependencies=[Depends(verify_auth)])
+def review_decide(review_id: str, body: Dict[str, Any], request: Request):
+    principal = _principal(request)
+    _require_admin(principal)
+    action = str(body.get("action") or "").strip().lower()
+    try:
+        item = _relations.decide_review(review_id, action, str(principal.get("id") or "master"))
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if not item:
+        raise HTTPException(status_code=404, detail="Review item not found")
+    _invalidate_read_cache()
+    return item
+
+
+@app.get("/v1/graph/", dependencies=[Depends(verify_auth)])
+def graph_view(
+    request: Request,
+    user_id: Optional[str] = Query(None),
+    app_id: Optional[str] = Query(None),
+    limit: int = Query(300, ge=1, le=1000),
+    include_declined: bool = Query(False),
+):
+    principal = _principal(request)
+    _enforce_scope(principal, "read")
+    requested_user, requested_app = _doc_scope(principal, user_id=user_id, app_id=app_id)
+    items = _filter_principal_items(_read_all_memories(), principal)
+    if requested_user:
+        items = [it for it in items if str(it.get("user_id") or (it.get("metadata") or {}).get("user_id") or "") == requested_user]
+    if requested_app:
+        items = [it for it in items if str((it.get("metadata") or {}).get("app_id") or it.get("app_id") or "") == requested_app]
+    items = _sort_by_time_desc(items)[:limit]
+    node_ids = {str(it.get("id")) for it in items if it.get("id")}
+    hidden = _relations.hidden_memory_ids()
+    nodes = []
+    for item in items:
+        mid = str(item.get("id") or "")
+        md = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+        nodes.append(
+            {
+                "id": mid,
+                "label": str(item.get("memory") or "")[:160],
+                "kind": md.get("kind") or md.get("type") or "record",
+                "app_id": md.get("app_id") or item.get("app_id"),
+                "user_id": item.get("user_id") or md.get("user_id"),
+                "created_at": item.get("created_at"),
+                "updated_at": item.get("updated_at"),
+                "superseded": mid in hidden,
+            }
+        )
+    relation_rows = _relations.list_relations(limit=2000, offset=0).get("results") or []
+    edges = []
+    for rel in relation_rows:
+        if not include_declined and rel.get("status") == "declined":
+            continue
+        if str(rel.get("src_id")) not in node_ids or str(rel.get("dst_id")) not in node_ids:
+            continue
+        edges.append(
+            {
+                "id": rel.get("id"),
+                "source": rel.get("src_id"),
+                "target": rel.get("dst_id"),
+                "relation": rel.get("relation"),
+                "status": rel.get("status"),
+                "confidence": rel.get("confidence"),
+            }
+        )
+    return {
+        "nodes": nodes,
+        "edges": edges,
+        "node_count": len(nodes),
+        "edge_count": len(edges),
+        "truncated": len(items) >= limit,
+        "hidden_nodes": len(hidden),
+    }
+
+
+@app.get("/v1/audit/", dependencies=[Depends(verify_auth)])
+def audit_list(
+    request: Request,
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+):
+    principal = _principal(request)
+    if not principal.get("master"):
+        raise HTTPException(status_code=403, detail="Only the master key can read the audit log")
+    return list_audit(_ext_store, limit=limit, offset=offset)
+
+
+@app.get("/v1/access/keys/", dependencies=[Depends(verify_auth)])
+def access_keys_list(request: Request, include_revoked: bool = Query(False)):
+    principal = _principal(request)
+    if not principal.get("master"):
+        raise HTTPException(status_code=403, detail="Only the master key can manage access keys")
+    return {"results": _keys.list_keys(include_revoked=include_revoked)}
+
+
+@app.post("/v1/access/keys/", dependencies=[Depends(verify_auth)])
+def access_keys_create(body: Dict[str, Any], request: Request):
+    principal = _principal(request)
+    if not principal.get("master"):
+        raise HTTPException(status_code=403, detail="Only the master key can manage access keys")
+    scopes = body.get("scopes")
+    if isinstance(scopes, str):
+        scopes = [x.strip() for x in scopes.split(",") if x.strip()]
+    if not isinstance(scopes, list):
+        raise HTTPException(status_code=400, detail="scopes must be a list")
+    try:
+        return _keys.create_key(
+            name=str(body.get("name") or ""),
+            scopes=[str(x) for x in scopes],
+            user_id=body.get("user_id"),
+            app_id=body.get("app_id"),
+            expires_in_days=body.get("expires_in_days"),
+            actor=str(principal.get("id") or "master"),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.delete("/v1/access/keys/{key_id}/", dependencies=[Depends(verify_auth)])
+def access_keys_revoke(key_id: str, request: Request):
+    principal = _principal(request)
+    if not principal.get("master"):
+        raise HTTPException(status_code=403, detail="Only the master key can manage access keys")
+    if not _keys.revoke_key(key_id, actor=str(principal.get("id") or "master")):
+        raise HTTPException(status_code=404, detail="Access key not found")
+    return {"message": "Access key revoked", "id": key_id}
+
+
+@app.get("/v1/dreaming/status/", dependencies=[Depends(verify_auth)])
+def dreaming_status(request: Request):
+    principal = _principal(request)
+    _require_admin(principal)
+    if _dreaming is None:
+        return {"enabled": False, "running": False, "runs": 0}
+    return _dreaming.status()
+
+
+@app.post("/v1/dreaming/run/", dependencies=[Depends(verify_auth)])
+def dreaming_run(body: Dict[str, Any], request: Request):
+    principal = _principal(request)
+    _require_admin(principal)
+    if _dreaming is None:
+        raise HTTPException(status_code=503, detail="Dreaming worker is not initialised")
+    dry_run = bool(body.get("dry_run")) if isinstance(body, dict) else False
+    try:
+        stats = _dreaming.run_once(dry_run=dry_run)
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"Dreaming cycle failed: {type(exc).__name__}")
+    audit(_ext_store, principal.get("id") or "master", "dreaming_run", "manual", {"dry_run": dry_run})
+    return stats
 
 
 @app.api_route(
@@ -1531,3 +2993,11 @@ async def official_passthrough(full_path: str, request: Request):
     ):
         _invalidate_config_summary()
     return Response(content=resp.content, status_code=resp.status_code, headers=response_headers)
+
+
+# Wire relation lookups to the read-model cache and start the opt-in
+# consolidation worker.  The worker is intentionally suggestion-only.
+_relations.memory_lookup = _find_memory
+_dreaming = DreamingWorker(lambda: _read_all_memories(force=True), _ext_store)
+if ext_config.DREAMING_ENABLED:
+    _dreaming.start()

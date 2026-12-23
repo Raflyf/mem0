@@ -2,3 +2,8 @@
 fastapi>=0.115,<1
 uvicorn[standard]>=0.30,<1
 httpx>=0.27,<1
+
+# Optional but strongly recommended on the VPS: direct Postgres read-model
+# (removes the upstream 1000-row cap and hosts the mem0_ext schema).
+# The gateway still boots and falls back to SQLite + upstream without it.
+psycopg[binary]>=3.1,<4

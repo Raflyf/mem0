@@ -14,3 +14,8 @@ admin-credentials.txt
 Thumbs.db
 .idea/
 .vscode/
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+.pytest_cache/
