@@ -66,13 +66,13 @@ LOCAL_EMBED_LONG_THRESHOLD: int = int(os.getenv("MEM0_LOCAL_EMBED_LONG_THRESHOLD
 LOCAL_EMBED_CACHE_MAX: int = max(0, int(os.getenv("MEM0_LOCAL_EMBED_CACHE_MAX", "512")))
 LOCAL_EMBED_CACHE_TTL: float = max(0.0, float(os.getenv("MEM0_LOCAL_EMBED_CACHE_TTL", "600")))
 
-CHAT_ATTEMPT_TIMEOUT = float(os.getenv("MEM0_LLM_ATTEMPT_TIMEOUT", "50"))
-CHAT_TOTAL_DEADLINE = float(os.getenv("MEM0_LLM_TOTAL_DEADLINE", "95"))
+CHAT_ATTEMPT_TIMEOUT = float(os.getenv("MEM0_LLM_ATTEMPT_TIMEOUT", "18"))
+CHAT_TOTAL_DEADLINE = float(os.getenv("MEM0_LLM_TOTAL_DEADLINE", "45"))
 EMBED_ATTEMPT_TIMEOUT = float(os.getenv("MEM0_EMBED_ATTEMPT_TIMEOUT", "20"))
 EMBED_TOTAL_DEADLINE = float(os.getenv("MEM0_EMBED_TOTAL_DEADLINE", "45"))
 LOCAL_EMBED_TIMEOUT = float(os.getenv("MEM0_LOCAL_EMBED_TIMEOUT", str(max(EMBED_ATTEMPT_TIMEOUT, 30.0))))
 KEY_COOLDOWN_SECONDS = float(os.getenv("MEM0_LLM_KEY_COOLDOWN_SECONDS", "45"))
-MODEL_COOLDOWN_SECONDS = float(os.getenv("MEM0_LLM_MODEL_COOLDOWN_SECONDS", "30"))
+MODEL_COOLDOWN_SECONDS = float(os.getenv("MEM0_LLM_MODEL_COOLDOWN_SECONDS", "90"))
 
 _LOCK = threading.Lock()
 _KEY_ROTATION = 0
@@ -333,7 +333,7 @@ def _proxy_chat(payload: Dict[str, Any]) -> JSONResponse:
                 _log_attempt("chat", model, key_idx, attempt_no, "timeout", elapsed)
                 attempts.append({"model": model, "key": key_idx, "status": "timeout"})
                 # Timeout model berarti model lambat/macet; langsung coba model lain.
-                _cool_model(model, 15)
+                _cool_model(model, 60)
                 break
             except httpx.HTTPError as exc:
                 elapsed = time.monotonic() - attempt_started
@@ -363,7 +363,7 @@ def _proxy_chat(payload: Dict[str, Any]) -> JSONResponse:
                 continue
             if status == 503:
                 # High demand biasanya level model, langsung pindah model.
-                _cool_model(model, 20)
+                _cool_model(model, 90)
                 break
             if status == 408:
                 _cool_key(key_idx, f"chat:{model}", 15)

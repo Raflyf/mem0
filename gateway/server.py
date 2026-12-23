@@ -54,11 +54,13 @@ from mem0_ext.intelligence import (  # noqa: E402
     CoreMemoryService,
     DreamingWorker,
     RelationService,
+    apply_version_freshness,
     audit,
     build_profile,
     is_valid_at,
     lexical_hybrid_fuse,
     list_audit,
+    normalize_memory_kind,
     reflect_memories,
     shingle_jaccard,
 )
@@ -82,6 +84,9 @@ FEATURES = [
     "context",
     "search_enrichment",
     "hybrid_memory_search",
+    "kind_normalization",
+    "version_freshness",
+    "strict_workspace_scope",
     "bi_temporal",
     "core_memory",
     "reflect",
@@ -386,9 +391,12 @@ def _is_workspace_app(value: Any) -> bool:
 
 
 def _expand_workspace_app(node: Any, preserve_app_id: Optional[str] = None) -> Any:
-    """Pencarian dari workspace root (D:\\code\\project) berlaku lintas proyek milik user."""
+    """Buka filter rafly-workspace lintas proyek hanya jika diaktifkan eksplisit."""
+    if not ext_config.EXPAND_WORKSPACE_APP:
+        return node
     if isinstance(node, list):
-        return [_expand_workspace_app(item, preserve_app_id) for item in node]
+        items = [_expand_workspace_app(item, preserve_app_id) for item in node]
+        return [item for item in items if item != {}]
     if not isinstance(node, dict):
         return node
     expanded: Dict[str, Any] = {}
@@ -396,7 +404,10 @@ def _expand_workspace_app(node: Any, preserve_app_id: Optional[str] = None) -> A
         if key == "app_id" and _is_workspace_app(value) and preserve_app_id != WORKSPACE_APP_ID:
             continue
         if key in ("AND", "OR", "NOT", "metadata"):
-            expanded[key] = _expand_workspace_app(value, preserve_app_id)
+            child = _expand_workspace_app(value, preserve_app_id)
+            if child == {} or child == []:
+                continue
+            expanded[key] = child
         else:
             expanded[key] = value
     return expanded
@@ -726,6 +737,16 @@ def _normalize_memory(item: Any) -> Dict[str, Any]:
     categories = md.get("categories")
     if categories and not out.get("categories"):
         out["categories"] = categories
+    if ext_config.NORMALIZE_MEMORY_KIND:
+        raw_kind = str(md.get("kind") or md.get("type") or "").strip()
+        text = str(out.get("memory") or md.get("data") or "")
+        norm_kind = normalize_memory_kind(text, raw_kind)
+        if norm_kind and norm_kind != raw_kind.lower():
+            md_copy = dict(md)
+            if raw_kind and not md_copy.get("raw_kind"):
+                md_copy["raw_kind"] = raw_kind
+            md_copy["kind"] = norm_kind
+            out["metadata"] = md_copy
     return out
 
 
@@ -1408,6 +1429,8 @@ def _apply_search_postprocessing(
             if age is not None:
                 mult = 1.0 + 0.06 * math.exp(-age / 14.0)
                 item["score"] = round(score * mult, 6)
+                if item.get("_rrf_score") is not None:
+                    item["_rrf_score"] = round(float(item["_rrf_score"]) * mult, 6)
                 if explain:
                     details = item.get("score_details") if isinstance(item.get("score_details"), dict) else {}
                     details = dict(details)
@@ -1606,7 +1629,8 @@ def _search_memories_core(
     use_hybrid = body.get("hybrid_lexical", ext_config.HYBRID_MEMORY_SEARCH)
     use_hybrid = bool(use_hybrid) if isinstance(use_hybrid, bool) else ext_config.HYBRID_MEMORY_SEARCH
     lexical_added = 0
-    if use_hybrid:
+    scoped_corpus: Optional[List[Dict[str, Any]]] = None
+    if use_hybrid or (as_of_dt is None and ext_config.VERSION_FRESHNESS):
         if all_items_cache is None:
             all_items_cache = _read_all_memories()
         scoped_corpus = (
@@ -1616,6 +1640,7 @@ def _search_memories_core(
         )
         if as_of_dt is not None:
             scoped_corpus = [m for m in scoped_corpus if is_valid_at(m, as_of_dt, vmap)]
+    if use_hybrid and scoped_corpus is not None:
         results, lexical_added = lexical_hybrid_fuse(
             results,
             scoped_corpus,
@@ -1625,6 +1650,10 @@ def _search_memories_core(
         )
     else:
         results.sort(key=lambda m: (_as_number(m.get("score")) or 0.0), reverse=True)
+
+    stale_demoted = 0
+    if as_of_dt is None and ext_config.VERSION_FRESHNESS and scoped_corpus is not None:
+        results, stale_demoted = apply_version_freshness(results, query, scoped_corpus)
 
     if as_of_dt is not None:
         results = [m for m in results if is_valid_at(m, as_of_dt, vmap)]
@@ -1637,13 +1666,18 @@ def _search_memories_core(
         body=body,
         include=include,
     )
-    # Strip internal RRF helper fields unless explain=True; attach temporal only when requested.
+    # Strip internal RRF/freshness helper fields unless explain=True; attach temporal only when requested.
     for item in processed.get("results") or []:
         rrf_val = item.pop("_rrf_score", None)
         lex_hits = item.pop("_lex_hits", None)
+        fresh_val = item.pop("_version_freshness", None)
         if explain and (rrf_val is not None or lex_hits is not None):
             details = dict(item.get("score_details") or {}) if isinstance(item.get("score_details"), dict) else {}
             details["hybrid"] = {"rrf_score": rrf_val, "lexical_hits": lex_hits or 0}
+            item["score_details"] = details
+        if explain and fresh_val is not None:
+            details = dict(item.get("score_details") or {}) if isinstance(item.get("score_details"), dict) else {}
+            details["version_freshness"] = fresh_val
             item["score_details"] = details
         if explain or include.get("temporal"):
             mid = str(item.get("id") or "")
@@ -1656,7 +1690,10 @@ def _search_memories_core(
             }
     if explain:
         processed["lexical_added"] = lexical_added
+        processed["stale_demoted"] = stale_demoted
         processed["hybrid_memory_search"] = use_hybrid
+        processed["kind_normalization"] = ext_config.NORMALIZE_MEMORY_KIND
+        processed["strict_workspace_scope"] = not ext_config.EXPAND_WORKSPACE_APP
     if errors:
         processed["warnings"] = [
             f"{len(errors)} search clause(s) failed upstream and were skipped"
@@ -2032,6 +2069,10 @@ def add_memories(body: Dict[str, Any], request: Request):
             # Top-level scope fields win over nested metadata to match list/search.
             metadata[key] = value.strip()
     _ensure_metadata_kind(clean_messages, metadata)
+    infer = body.get("infer", True) if isinstance(body.get("infer", True), bool) else True
+    if not infer and ext_config.NORMALIZE_MEMORY_KIND:
+        raw_text = "\n".join(m["content"] for m in clean_messages)
+        metadata["kind"] = normalize_memory_kind(raw_text, str(metadata.get("kind") or ""))
 
     # Normalisasi scope: user -> nama orang, app -> nama proyek, agent -> harness,
     # run -> label pekerjaan. ID sesi asli tetap disimpan di metadata.session_id.
@@ -2087,9 +2128,7 @@ def add_memories(body: Dict[str, Any], request: Request):
     payload: Dict[str, Any] = {"messages": clean_messages}
     payload.update(scope)
     payload["metadata"] = metadata
-    payload["infer"] = infer = (
-        body.get("infer", True) if isinstance(body.get("infer", True), bool) else True
-    )
+    payload["infer"] = infer
     if prompt:
         payload["prompt"] = prompt
     for key in ("expiration_date", "memory_type"):

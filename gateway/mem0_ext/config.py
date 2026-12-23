@@ -31,7 +31,7 @@ def env_csv(name: str, default: str = "") -> List[str]:
     return [item.strip() for item in raw.split(",") if item.strip()]
 
 
-EXTENSION_VERSION = "1.1.0"
+EXTENSION_VERSION = "1.2.0"
 DEFAULT_USER_ID = os.environ.get("MEM0_DEFAULT_USER_ID", "rafly")
 DEFAULT_APP_ID = os.environ.get("MEM0_DEFAULT_APP_ID", "rafly-workspace")
 
@@ -77,5 +77,8 @@ CORE_MEMORY_MAX_CHARS = max(200, env_int("MEM0_CORE_MEMORY_MAX_CHARS", 1200))
 PROMPT_MAX_CHARS = max(1000, env_int("MEM0_PROMPT_MAX_CHARS", 4000))
 HYBRID_MEMORY_SEARCH = env_bool("MEM0_HYBRID_MEMORY_SEARCH", True)
 HYBRID_LEXICAL_WEIGHT = max(0.0, min(2.0, env_float("MEM0_HYBRID_LEXICAL_WEIGHT", 0.9)))
+EXPAND_WORKSPACE_APP = env_bool("MEM0_EXPAND_WORKSPACE_APP", False)
+NORMALIZE_MEMORY_KIND = env_bool("MEM0_NORMALIZE_MEMORY_KIND", True)
+VERSION_FRESHNESS = env_bool("MEM0_VERSION_FRESHNESS", True)
 
 ALLOWED_SCOPES = {"read", "write", "delete", "admin", "*"}

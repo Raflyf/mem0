@@ -1370,11 +1370,213 @@ _STOPWORDS_HYBRID = {
     "execution", "running", "run", "project", "memory", "memories", "user", "agent",
     "coding", "session", "date", "december", "january", "february", "march", "april",
     "may", "june", "july", "august", "september", "october", "november", "workspace",
+    "latest", "current", "tell", "show", "give", "please", "check", "explain",
+    "should", "could", "would", "their", "there", "these", "those", "where",
+    "still", "make", "made", "like", "just", "very", "more", "most", "also", "only",
     "yang", "untuk", "dengan", "dari", "pada", "atau", "juga", "bisa", "akan",
     "sudah", "belum", "tidak", "kalau", "bagaimana", "cara", "apakah", "sekarang",
     "dan", "di", "ke", "ini", "itu", "saat", "oleh", "ada",
+    "saya", "kamu", "apa", "lagi", "yg", "nya", "bikin", "paling", "buat",
 }
 _REFLECT_KINDS = {"error_resolution", "project_learning", "decision", "verification", "implementation"}
+
+# v1.2 zero-LLM-cost accuracy & freshness guards:
+#   - normalize_memory_kind: reclassify non-error memories stamped error_resolution
+#   - apply_version_freshness: demote superseded release memories in default search
+_REAL_ERROR_RE = re.compile(
+    r"\b(?:errors?|bugs?|fail(?:s|ed|ing|ure)?|fix(?:es|ed|ing)?|hotfix|crash(?:es|ed|ing)?|"
+    r"exceptions?|timeouts?|timed?\s*out|nameerror|typeerror|valueerror|keyerror|"
+    r"syntax(?:error)?|traceback|panic|broken|clipping|clipped|truncat(?:ed|ion)|"
+    r"denied|blocked|reject(?:ed|s)?|mismatch|invalid|missing|duplicate|issues?|"
+    r"problems?|regressions?|leak(?:s|ed|ing)?|outages?|corrupt(?:ed|ion)?|hung|"
+    r"stuck|oom|garbled|unreadable|overflow|deadlock|race\s+condition|conflicts?|"
+    r"wrong|misclassif(?:ied|ication)|retry\s+storm|high\s+latency|tail\s+latency|"
+    r"bottlenecks?|not\s+working|unable\s+to|cannot\s+(?:connect|load|start|find|read|write|parse|open|run)|"
+    r"400|401|403|404|408|409|422|429|500|502|503|504|e\d{4}|"
+    r"perbaikan|gagal|rusak|ngebug|terpotong|macet|bocor)\b",
+    re.IGNORECASE,
+)
+_DECISION_NORM_RE = re.compile(
+    r"\b(?:decided|decision|prefers?|preferred|wants?|policy|policies|rule|rules|"
+    r"convention|conventions|always|never|must|do\s+not\s+touch|excluded?|"
+    r"opted?\s+to|keputusan|lebih\s+suka|jangan|selalu|tidak\s+usah)\b",
+    re.IGNORECASE,
+)
+_VERIFICATION_NORM_RE = re.compile(
+    r"\b(?:verified|passed|validated|confirmed|smoke\s+test|all\s+\d+\s+tests?|"
+    r"published|released|release\s+v?\d|msi|ci\s+run|exit\s+0|successfully\s+built)\b",
+    re.IGNORECASE,
+)
+_IMPLEMENTATION_NORM_RE = re.compile(
+    r"\b(?:implemented|added|includes?|created|updated|configured|deployed|"
+    r"refactored|migrated|supports?|uses?|architecture|built|upgraded|"
+    r"integrated|wired|enabled|installed|script)\b",
+    re.IGNORECASE,
+)
+_RELEASE_CTX_RE = re.compile(
+    r"\b(?:release[ds]?|published|bumped|tag(?:ged)?|msi|portable|installer|changelog|includes?|version)\b",
+    re.IGNORECASE,
+)
+_SUBJECT_VER_RE = re.compile(
+    r"\b([a-z][a-z0-9_-]{2,24})(?:\s+(ext|extension|gateway|server|plugin|app|desktop|monitor|cli|release|version|v)){0,2}\s+v?(\d+)\.(\d+)\.(\d+)\b",
+    re.IGNORECASE,
+)
+_IGNORED_VER_SUBJECTS = {
+    "the", "and", "for", "with", "from", "was", "were", "has", "have", "into",
+    "version", "release", "releases", "build", "tag", "updated", "current", "latest",
+    "python", "node", "nodejs", "rust", "cargo", "egui", "tauri", "postgres",
+    "postgresql", "pgvector", "docker", "windows", "powershell", "pwsh", "linux",
+    "ubuntu", "debian", "tailwind", "tailwindcss", "react", "next", "nextjs",
+    "vue", "vite", "fastmcp", "fastapi", "openai", "gemini", "qwen", "llama",
+    "typescript", "javascript", "uvicorn", "httpx", "pytest", "sqlite", "git",
+}
+_HISTORICAL_QUERY_RE = re.compile(
+    r"\b(?:history|changelog|previous|older|old|earlier|sebelumnya|riwayat|lama|compare|diff|rollback|downgrade)\b",
+    re.IGNORECASE,
+)
+_QUERY_SEMVER_RE = re.compile(r"\bv?(\d+\.\d+\.\d+)\b")
+
+
+def normalize_memory_kind(text: str, current_kind: Optional[str]) -> str:
+    """Conservatively normalize misclassified memory kinds (0 LLM calls).
+
+    Leaves genuine ``error_resolution`` memories and explicit non-error kinds
+    untouched. Only reclassifies ``error_resolution`` entries that carry no
+    error/bug/fix/outage/HTTP-error signal (often stamped from session-level
+    ``capture_mode='self_learning'``) or missing/``record`` labels.
+    """
+    raw = str(current_kind or "").strip().lower()
+    txt = str(text or "").strip()
+    if not txt:
+        return raw or "record"
+    if raw in ("session_summary", "session_digest", "decision", "implementation", "verification"):
+        return raw
+    if raw == "error_resolution":
+        if _REAL_ERROR_RE.search(txt):
+            return "error_resolution"
+        if _DECISION_NORM_RE.search(txt):
+            return "decision"
+        if _VERIFICATION_NORM_RE.search(txt):
+            return "verification"
+        if _IMPLEMENTATION_NORM_RE.search(txt):
+            return "implementation"
+        return "project_learning"
+    if raw in ("", "record", "missing", "memory"):
+        if _REAL_ERROR_RE.search(txt):
+            return "error_resolution"
+        if _DECISION_NORM_RE.search(txt):
+            return "decision"
+        if _VERIFICATION_NORM_RE.search(txt):
+            return "verification"
+        if _IMPLEMENTATION_NORM_RE.search(txt):
+            return "implementation"
+        return "project_learning"
+    return raw
+
+
+def _extract_release_tracks(text: str) -> Dict[Tuple[str, int], Tuple[int, int, int]]:
+    """Extract highest semver per ``(subject_track, major)`` from a release memory."""
+    if not text or not _RELEASE_CTX_RE.search(text):
+        return {}
+    tracks: Dict[Tuple[str, int], Tuple[int, int, int]] = {}
+    low = text.lower()
+    for match in _SUBJECT_VER_RE.finditer(text):
+        base = match.group(1).lower()
+        if base in _IGNORED_VER_SUBJECTS:
+            continue
+        if base in ("desktop", "monitor") and any(tok in low for tok in ("mem0", "mcp", "core memory", "bi-temporal", "reflect")):
+            base = "mem0"
+        qual = (match.group(2) or "").lower()
+        if qual in ("ext", "extension"):
+            track = f"{base}:ext"
+        elif qual in ("gateway", "server", "plugin"):
+            track = f"{base}:{qual}"
+        else:
+            track = base
+        ver = (int(match.group(3)), int(match.group(4)), int(match.group(5)))
+        key = (track, ver[0])
+        prev = tracks.get(key)
+        if prev is None or ver > prev:
+            tracks[key] = ver
+    return tracks
+
+
+def apply_version_freshness(
+    results: List[Dict[str, Any]],
+    query: str,
+    corpus: Sequence[Dict[str, Any]],
+) -> Tuple[List[Dict[str, Any]], int]:
+    """Demote stale release/version memories relative to the latest seen version.
+
+    Skips demotion if the query asks for a specific version string or asks for
+    history/changelog/comparison. Multiplies both ``score`` and ``_rrf_score``
+    so hybrid RRF sorting honors freshness without deleting older memories.
+    """
+    if not results or not corpus:
+        return list(results), 0
+    if _HISTORICAL_QUERY_RE.search(str(query or "")):
+        return list(results), 0
+    requested_vers = {m.group(1) for m in _QUERY_SEMVER_RE.finditer(str(query or ""))}
+
+    latest_by_track: Dict[Tuple[str, int], Tuple[int, int, int]] = {}
+    for item in corpus:
+        if not isinstance(item, dict):
+            continue
+        tracks = _extract_release_tracks(_memory_text(item))
+        for key, ver in tracks.items():
+            prev = latest_by_track.get(key)
+            if prev is None or ver > prev:
+                latest_by_track[key] = ver
+    if not latest_by_track:
+        return list(results), 0
+
+    out: List[Dict[str, Any]] = []
+    demoted = 0
+    has_rrf = any(isinstance(it, dict) and it.get("_rrf_score") is not None for it in results)
+    for item in results:
+        clone = dict(item)
+        tracks = _extract_release_tracks(_memory_text(clone))
+        worst_mult = 1.0
+        fresh_meta: Optional[Dict[str, Any]] = None
+        for key, ver in tracks.items():
+            latest = latest_by_track.get(key)
+            if latest is None or ver >= latest:
+                continue
+            ver_str = f"{ver[0]}.{ver[1]}.{ver[2]}"
+            if ver_str in requested_vers:
+                continue
+            if latest[1] > ver[1]:
+                behind = (latest[1] - ver[1]) * 10 + max(1, latest[2] - ver[2])
+            else:
+                behind = latest[2] - ver[2]
+            mult = max(0.60, round(0.82 ** min(3, max(1, behind)), 4))
+            if mult < worst_mult:
+                worst_mult = mult
+                fresh_meta = {
+                    "track": key[0],
+                    "version": ver_str,
+                    "latest": f"{latest[0]}.{latest[1]}.{latest[2]}",
+                    "multiplier": mult,
+                }
+        if worst_mult < 1.0:
+            demoted += 1
+            score = float(clone.get("score") or 0.0)
+            clone["score"] = round(score * worst_mult, 6)
+            if clone.get("_rrf_score") is not None:
+                clone["_rrf_score"] = round(float(clone["_rrf_score"]) * worst_mult, 6)
+            if fresh_meta is not None:
+                clone["_version_freshness"] = fresh_meta
+        out.append(clone)
+
+    if demoted > 0:
+        if has_rrf:
+            out.sort(
+                key=lambda m: (float(m.get("_rrf_score") or 0.0), float(m.get("score") or 0.0)),
+                reverse=True,
+            )
+        else:
+            out.sort(key=lambda m: float(m.get("score") or 0.0), reverse=True)
+    return out, demoted
 
 
 class CoreMemoryService:
@@ -1564,6 +1766,21 @@ def lexical_hybrid_fuse(
     if not terms or not corpus or lexical_weight <= 0.0:
         return list(vector_results), 0
 
+    term_patterns: Dict[str, Optional[re.Pattern[str]]] = {
+        term: (
+            None
+            if (_is_technical_term(term) or len(term) >= 5)
+            else re.compile(rf"(?<![A-Za-z0-9_]){re.escape(term)}(?![A-Za-z0-9_])")
+        )
+        for term in terms
+    }
+
+    def _term_count(text: str, term: str) -> int:
+        pat = term_patterns[term]
+        if pat is None:
+            return text.count(term)
+        return len(pat.findall(text))
+
     n_docs = len(corpus)
     doc_texts: List[Tuple[str, Dict[str, Any], str]] = []
     df: Counter = Counter()
@@ -1578,7 +1795,8 @@ def lexical_hybrid_fuse(
         total_len += len(text)
         doc_texts.append((mid, item, text))
         for term in terms:
-            if term in text:
+            pat = term_patterns[term]
+            if (term in text) if pat is None else bool(pat.search(text)):
                 df[term] += 1
     if not doc_texts:
         return list(vector_results), 0
@@ -1590,10 +1808,11 @@ def lexical_hybrid_fuse(
         matched = 0
         dl_norm = 0.5 + 0.5 * (len(text) / avg_len)
         for term in terms:
-            if term not in text:
+            tf_raw = _term_count(text, term)
+            if tf_raw <= 0:
                 continue
             matched += 1
-            tf = min(5, text.count(term))
+            tf = min(5, tf_raw)
             idf = math.log(1.0 + (n_docs - df[term] + 0.5) / (df[term] + 0.5))
             boost = 1.6 if _is_technical_term(term) else 1.0
             score += idf * boost * (tf * 2.2) / (tf + 1.2 * dl_norm)
