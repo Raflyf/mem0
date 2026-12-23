@@ -22,15 +22,17 @@ pub enum Tab {
     Memories,
     Requests,
     Entities,
+    Intel,
     Settings,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 5] = [
+    pub const ALL: [Tab; 6] = [
         Tab::Overview,
         Tab::Memories,
         Tab::Requests,
         Tab::Entities,
+        Tab::Intel,
         Tab::Settings,
     ];
     pub fn index(self) -> usize {
@@ -39,7 +41,8 @@ impl Tab {
             Tab::Memories => 1,
             Tab::Requests => 2,
             Tab::Entities => 3,
-            Tab::Settings => 4,
+            Tab::Intel => 4,
+            Tab::Settings => 5,
         }
     }
     pub fn title(self) -> &'static str {
@@ -48,6 +51,7 @@ impl Tab {
             Tab::Memories => "Memories",
             Tab::Requests => "Requests",
             Tab::Entities => "Entities",
+            Tab::Intel => "Intel",
             Tab::Settings => "Settings",
         }
     }
@@ -61,6 +65,7 @@ impl Tab {
             ),
             Tab::Requests => format!("{} CALLS LOGGED  /  READ-ONLY", snap.requests.len()),
             Tab::Entities => format!("{} TRACKED ENTITIES", snap.entities.len()),
+            Tab::Intel => "PROFILE  /  CONTEXT  /  DOCS  /  REVIEW QUEUE".to_string(),
             Tab::Settings => "GATEWAY, VPS TELEMETRY & REFRESH".to_string(),
         }
     }
@@ -128,6 +133,13 @@ pub struct App {
     pub started: Instant,
     pub toast: Option<Toast>,
     pub last_error_key: Option<String>,
+
+    // Intel view state (profile, context, documents, relations, review)
+    pub intel: IntelSnapshot,
+    pub intel_loading: bool,
+    pub intel_rx: Option<mpsc::Receiver<IntelSnapshot>>,
+    pub review_rx: Option<mpsc::Receiver<Result<(), String>>>,
+    pub review_pending: Option<String>,
 
     // Memories view state
     pub mem_search: String,
@@ -201,6 +213,11 @@ impl App {
             started: Instant::now(),
             toast: None,
             last_error_key: None,
+            intel: IntelSnapshot::default(),
+            intel_loading: false,
+            intel_rx: None,
+            review_rx: None,
+            review_pending: None,
             mem_search: String::new(),
             mem_user: String::new(),
             mem_agent: String::new(),
@@ -429,6 +446,7 @@ impl App {
             Tab::Memories => self.mem_page = 0,
             Tab::Requests => self.req_page = 0,
             Tab::Entities => self.ent_page = 0,
+            Tab::Intel => self.load_intel(),
             Tab::Overview => {}
         }
     }
@@ -580,6 +598,85 @@ impl App {
         }
     }
 
+    pub fn load_intel(&mut self) {
+        if self.intel_loading {
+            return;
+        }
+        self.intel_loading = true;
+        let cfg = self.cfg.clone();
+        let ctx = self.ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        self.intel_rx = Some(rx);
+        std::thread::spawn(move || {
+            let intel = api::fetch_intel(&cfg);
+            let _ = tx.send(intel);
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_intel(&mut self) {
+        let result = match self.intel_rx.as_ref() {
+            Some(rx) => rx.try_recv(),
+            None => return,
+        };
+        match result {
+            Ok(intel) => {
+                self.intel = intel;
+                self.intel_loading = false;
+                self.intel_rx = None;
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.intel_loading = false;
+                self.intel_rx = None;
+                self.intel
+                    .errors
+                    .push("Intel worker stopped unexpectedly. Press R to retry.".to_string());
+            }
+        }
+    }
+
+    pub fn decide_review(&mut self, review_id: String, action: &'static str) {
+        if self.review_rx.is_some() {
+            return;
+        }
+        self.review_pending = Some(review_id.clone());
+        let cfg = self.cfg.clone();
+        let ctx = self.ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        self.review_rx = Some(rx);
+        std::thread::spawn(move || {
+            let result = api::decide_review(&cfg, &review_id, action);
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_review(&mut self) {
+        let result = match self.review_rx.as_ref() {
+            Some(rx) => rx.try_recv(),
+            None => return,
+        };
+        match result {
+            Ok(Ok(())) => {
+                self.review_rx = None;
+                self.review_pending = None;
+                self.toast_success("Review decided", "The relation queue was updated.");
+                self.load_intel();
+            }
+            Ok(Err(err)) => {
+                self.review_rx = None;
+                self.review_pending = None;
+                self.toast_error("Review failed", err);
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.review_rx = None;
+                self.review_pending = None;
+            }
+        }
+    }
+
     fn poll_worker(&mut self) {
         let result = match self.rx.as_ref() {
             Some(rx) => rx.try_recv(),
@@ -592,6 +689,9 @@ impl App {
                 self.rx = None;
                 self.last_fetch = Some(Instant::now());
                 self.handle_fetch_errors();
+                if self.tab == Tab::Intel {
+                    self.load_intel();
+                }
             }
             Err(mpsc::TryRecvError::Empty) => {}
             Err(mpsc::TryRecvError::Disconnected) => {
@@ -1420,6 +1520,8 @@ impl eframe::App for App {
         let ctx = root.ctx().clone();
         self.tick_theme();
         self.poll_worker();
+        self.poll_intel();
+        self.poll_review();
         self.poll_update();
         self.keys(&ctx);
         self.auto_refresh_tick();
@@ -1487,6 +1589,7 @@ impl eframe::App for App {
                 Tab::Memories => views::memories(self, ui),
                 Tab::Requests => views::requests(self, ui),
                 Tab::Entities => views::entities(self, ui),
+                Tab::Intel => views::intel(self, ui),
                 Tab::Settings => views::settings(self, ui),
             });
 

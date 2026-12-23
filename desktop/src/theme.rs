@@ -387,6 +387,12 @@ pub fn luminance(c: Color32) -> f32 {
     0.2126 * f(c.r()) + 0.7152 * f(c.g()) + 0.0722 * f(c.b())
 }
 
+/// WCAG contrast ratio between two relative luminances.
+pub fn contrast_ratio(a: f32, b: f32) -> f32 {
+    let (hi, lo) = if a >= b { (a, b) } else { (b, a) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
 fn acrylic_accent(accent_hex: &str) -> (Color32, Color32, Color32) {
     let mut accent = parse_hex(accent_hex).unwrap_or(Color32::from_rgb(138, 180, 248));
     // Keep accent text legible on dark frosted glass even if the user picks a
@@ -398,11 +404,13 @@ fn acrylic_accent(accent_hex: &str) -> (Color32, Color32, Color32) {
         accent = lerp_color(accent, Color32::WHITE, 0.12);
         lum = luminance(accent);
     }
-    let on_accent = if lum > 0.46 {
-        Color32::from_rgb(8, 12, 20)
-    } else {
-        Color32::from_rgb(250, 252, 255)
-    };
+    // Pick whichever text color actually has the higher contrast ratio instead
+    // of guessing from a fixed luminance threshold.
+    let dark = Color32::from_rgb(8, 12, 20);
+    let light = Color32::from_rgb(250, 252, 255);
+    let dark_ratio = contrast_ratio(lum, luminance(dark));
+    let light_ratio = contrast_ratio(lum, luminance(light));
+    let on_accent = if dark_ratio >= light_ratio { dark } else { light };
     let accent_dim = lerp_color(accent, Color32::from_rgb(10, 14, 24), 0.34);
     (accent, accent_dim, on_accent)
 }
@@ -764,23 +772,23 @@ pub fn rule(ui: &mut Ui, color: Color32) {
 
 /// Rough character budget for a proportional label of `size`.
 pub fn fit_chars(px: f32, size: f32) -> usize {
-    ((px / (size * 0.55)).floor() as usize).max(4)
+    // 0.62em is a safe average for the mono/display faces used here; the old
+    // 0.55 estimate under-budgeted by ~13% and let labels bleed into the next
+    // column (kind pills, latency values, and right-aligned metadata).
+    ((px / (size * 0.62)).floor() as usize).max(4)
 }
 
 pub fn truncate(text: &str, max_chars: usize) -> String {
     let clean = text.replace(['\r', '\n', '\t'], " ");
     let trimmed = clean.trim();
-    let mut out = String::with_capacity(max_chars.min(trimmed.len()) + 3);
-    let mut chars = trimmed.chars();
-    for _ in 0..max_chars {
-        match chars.next() {
-            Some(c) => out.push(c),
-            None => return out,
-        }
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
     }
-    if chars.next().is_some() {
-        out.push_str("...");
-    }
+    // Reserve room for the ellipsis so the returned string never exceeds the
+    // character budget it was given.
+    let keep = max_chars.saturating_sub(3).max(1);
+    let mut out: String = trimmed.chars().take(keep).collect();
+    out.push_str("...");
     out
 }
 
@@ -907,6 +915,15 @@ pub fn nav_icon(p: &Painter, center: Pos2, kind: u8, color: Color32) {
             p.circle_filled(c, 2.1, color);
         }
         4 => {
+            // Intel: orbit + core (profile, relations, documents)
+            p.circle_stroke(center, 6.4, Stroke::new(1.2, tint(color, 170)));
+            p.circle_filled(center, 2.4, color);
+            for angle in [0.0f32, 2.094, 4.188] {
+                let pt = center + Vec2::angled(angle) * 6.4;
+                p.circle_filled(pt, 1.6, color);
+            }
+        }
+        5 => {
             // Settings: sliders
             for (y, knob) in [(-4.0f32, -2.5f32), (4.0, 3.0)] {
                 p.line_segment(
@@ -915,20 +932,6 @@ pub fn nav_icon(p: &Painter, center: Pos2, kind: u8, color: Color32) {
                 );
                 p.circle_filled(center + Vec2::new(knob, y), 2.3, col_ink());
                 p.circle_stroke(center + Vec2::new(knob, y), 2.3, Stroke::new(1.5, color));
-            }
-        }
-        5 => {
-            // VPS: two stacked server trays with LEDs
-            for (dy, led) in [(-3.6f32, 3.0f32), (3.2, -1.5f32)] {
-                let tray =
-                    Rect::from_min_size(center + Vec2::new(-7.5, dy - 2.2), Vec2::new(15.0, 4.8));
-                p.rect_stroke(
-                    tray,
-                    CornerRadius::same(1),
-                    Stroke::new(1.2, color),
-                    egui::StrokeKind::Inside,
-                );
-                p.circle_filled(center + Vec2::new(led, dy + 0.2), 1.05, color);
             }
         }
         _ => {}
@@ -1018,4 +1021,34 @@ pub fn paint_caps(p: &Painter, pos: Pos2, text: &str, color: Color32) {
         mono_id(8.8),
         color,
     );
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_respects_budget() {
+        assert_eq!(truncate("short", 10), "short");
+        for budget in [4usize, 8, 10, 16] {
+            let out = truncate("abcdefghijklmnopqrstuvwxyz", budget);
+            assert!(
+                out.chars().count() <= budget,
+                "budget {budget} produced {} chars: {out}",
+                out.chars().count()
+            );
+            assert!(out.ends_with("..."));
+        }
+    }
+
+    #[test]
+    fn accent_text_keeps_contrast() {
+        for hex in ["#FFD166", "#1B2A4A", "#8AB4F8", "#E63946", "#2A9D8F"] {
+            let (accent, _, on) = acrylic_accent(hex);
+            let ratio = contrast_ratio(luminance(accent), luminance(on));
+            assert!(ratio >= 4.5, "{hex} has contrast {ratio:.2}");
+        }
+        assert!(contrast_ratio(0.8, 0.05) > 7.0);
+    }
 }

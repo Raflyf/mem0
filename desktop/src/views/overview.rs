@@ -849,10 +849,16 @@ fn ingest_card(app: &App, ui: &mut Ui) {
                 CornerRadius::same(2),
                 col,
             );
+            // Fixed columns: name | bar | value. The bar used to run under the
+            // right-aligned count/percentage text.
+            let value_w = 84.0_f32.min((row.width() * 0.30).max(64.0));
+            let name_w = (row.width() * 0.26).clamp(70.0, 130.0);
+            let bar_left = row.left() + 14.0 + name_w + 10.0;
+            let bar_right = (row.right() - value_w - 10.0).max(bar_left + 20.0);
             p.text(
                 Pos2::new(row.left() + 14.0, row.center().y),
                 Align2::LEFT_CENTER,
-                truncate(name, 18),
+                truncate(name, fit_chars(name_w, 9.4)),
                 mono_id(9.4),
                 col_text(),
             );
@@ -867,10 +873,10 @@ fn ingest_card(app: &App, ui: &mut Ui) {
                 mono_id(8.6),
                 col_dim(),
             );
-            let bar_w = row.width() - 128.0;
+            let bar_w = bar_right - bar_left;
             if bar_w > 20.0 {
                 let bar = Rect::from_min_size(
-                    Pos2::new(row.left() + 112.0, row.center().y - 2.5),
+                    Pos2::new(bar_left, row.center().y - 2.5),
                     Vec2::new(bar_w, 5.0),
                 );
                 p.rect_filled(bar, CornerRadius::same(2), col_rule_soft());

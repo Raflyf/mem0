@@ -14,7 +14,7 @@ pub fn paint(ctx: &egui::Context, theme: ThemeId, now: f32) {
         return;
     }
     let painter = ctx
-        .layer_painter(LayerId::new(Order::Middle, egui::Id::new("ambient_fx")))
+        .layer_painter(LayerId::new(Order::Background, egui::Id::new("ambient_fx")))
         .with_clip_rect(rect);
     match kind {
         AmbientKind::Petals => paint_petals(&painter, rect, now),

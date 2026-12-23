@@ -65,6 +65,39 @@ impl Client {
             message: format!("Invalid JSON from {path}: {err}"),
         })
     }
+
+    fn post(&self, path: &str, body: &serde_json::Value) -> Result<String, ApiError> {
+        let url = format!("{}{}", self.base, path);
+        let mut req = self
+            .agent
+            .post(&url)
+            .set("Accept", "application/json")
+            .set("Content-Type", "application/json")
+            .set(
+                "User-Agent",
+                concat!("mem0-monitor/", env!("CARGO_PKG_VERSION")),
+            );
+        if !self.key.is_empty() {
+            req = req.set("Authorization", &format!("Bearer {}", self.key));
+        }
+        let resp = req.send_string(&body.to_string()).map_err(|err| match err {
+            ureq::Error::Status(code, response) => {
+                let body = response.into_string().unwrap_or_default();
+                ApiError {
+                    status: code,
+                    message: extract_detail(&body),
+                }
+            }
+            ureq::Error::Transport(transport) => ApiError {
+                status: 0,
+                message: transport.to_string(),
+            },
+        })?;
+        resp.into_string().map_err(|err| ApiError {
+            status: 0,
+            message: format!("Failed reading {path}: {err}"),
+        })
+    }
 }
 
 fn extract_detail(body: &str) -> String {
@@ -307,4 +340,64 @@ pub fn fetch_snapshot(cfg: &Config) -> Snapshot {
     snap.fetched_at = Some(Local::now());
     snap.latency_ms = started.elapsed().as_millis();
     snap
+}
+
+
+/// Loads the gateway intelligence extensions for the Intel tab. Read-only;
+/// failures are collected per endpoint so one missing feature never blanks the
+/// whole page.
+pub fn fetch_intel(cfg: &Config) -> IntelSnapshot {
+    let mut out = IntelSnapshot::default();
+    let base = cfg.trimmed_gateway();
+    if base.is_empty() || !valid_url(&base) {
+        out.errors.push("Gateway URL is not configured.".to_string());
+        return out;
+    }
+    let client = Client::new(&base, &cfg.api_key);
+
+    match client.get_json::<ProfileResponse>("/v1/profile/?limit=12&days=30") {
+        Ok(v) => out.profile = Some(v),
+        Err(err) => out.errors.push(format!("Profile: {}", err.message)),
+    }
+    match client.get_json::<ContextResponse>("/v1/context/") {
+        Ok(v) => out.context = Some(v),
+        Err(err) => out.errors.push(format!("Context: {}", err.message)),
+    }
+    match client.get_json::<DocumentPage>("/v1/documents/?page_size=50") {
+        Ok(v) => {
+            out.documents_total = v.total;
+            out.documents = v.results;
+        }
+        Err(err) => out.errors.push(format!("Documents: {}", err.message)),
+    }
+    match client.get_json::<RelationPage>("/v1/relations/?limit=100") {
+        Ok(v) => {
+            out.relations_total = v.total;
+            out.relations = v.results;
+        }
+        Err(err) => out.errors.push(format!("Relations: {}", err.message)),
+    }
+    match client.get_json::<ReviewPage>("/v1/review/?status=pending&limit=100") {
+        Ok(v) => {
+            out.review_total = v.total;
+            out.review = v.results;
+        }
+        Err(err) => out.errors.push(format!("Review: {}", err.message)),
+    }
+    out.fetched_at = Some(Local::now());
+    out
+}
+
+/// Approve or decline a pending review item.
+pub fn decide_review(cfg: &Config, review_id: &str, action: &str) -> Result<(), String> {
+    let base = cfg.trimmed_gateway();
+    if base.is_empty() || !valid_url(&base) {
+        return Err("Gateway URL is not configured.".to_string());
+    }
+    let client = Client::new(&base, &cfg.api_key);
+    let body = serde_json::json!({ "action": action });
+    client
+        .post(&format!("/v1/review/{review_id}/"), &body)
+        .map(|_| ())
+        .map_err(|err| err.message)
 }

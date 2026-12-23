@@ -176,6 +176,202 @@ pub struct Snapshot {
     pub latency_ms: u128,
 }
 
+// ---------------------------------------------------------------------------
+// Gateway intelligence extensions (profile, context, documents, relations,
+// review queue). All read-only except review decisions.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ProfileItem {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub memory: String,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub app_id: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub bucket: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ProfileStats {
+    #[serde(default)]
+    pub considered: u64,
+    #[serde(rename = "static", default)]
+    pub static_count: u64,
+    #[serde(default)]
+    pub dynamic: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ProfileBody {
+    #[serde(rename = "static", default)]
+    pub static_items: Vec<ProfileItem>,
+    #[serde(default)]
+    pub dynamic: Vec<ProfileItem>,
+    #[serde(default)]
+    pub buckets: std::collections::BTreeMap<String, Vec<ProfileItem>>,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub stats: ProfileStats,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ProfileResponse {
+    #[serde(default)]
+    pub profile: ProfileBody,
+    #[serde(default)]
+    pub generated_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ContextEntry {
+    #[serde(default)]
+    pub user_id: Option<String>,
+    #[serde(default)]
+    pub app_id: Option<String>,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ContextResponse {
+    #[serde(default)]
+    pub org: ContextEntry,
+    #[serde(default)]
+    pub scopes: Vec<ContextEntry>,
+    #[serde(default)]
+    pub max_chars: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct DocumentItem {
+    #[serde(default)]
+    pub doc_id: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub chunk_count: u64,
+    #[serde(default)]
+    pub app_id: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct DocumentPage {
+    #[serde(default)]
+    pub results: Vec<DocumentItem>,
+    #[serde(default)]
+    pub total: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct RelationItem {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub src_id: String,
+    #[serde(default)]
+    pub dst_id: String,
+    #[serde(default)]
+    pub relation: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub confidence: f64,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct RelationPage {
+    #[serde(default)]
+    pub results: Vec<RelationItem>,
+    #[serde(default)]
+    pub total: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ReviewItem {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub memory_id: Option<String>,
+    #[serde(default)]
+    pub relation_id: Option<String>,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub payload: Value,
+    #[serde(default)]
+    pub created_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ReviewPage {
+    #[serde(default)]
+    pub results: Vec<ReviewItem>,
+    #[serde(default)]
+    pub total: u64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct IntelSnapshot {
+    pub profile: Option<ProfileResponse>,
+    pub context: Option<ContextResponse>,
+    pub documents: Vec<DocumentItem>,
+    pub documents_total: u64,
+    pub relations: Vec<RelationItem>,
+    pub relations_total: u64,
+    pub review: Vec<ReviewItem>,
+    pub review_total: u64,
+    pub errors: Vec<String>,
+    pub fetched_at: Option<DateTime<Local>>,
+}
+
+impl IntelSnapshot {
+    pub fn is_empty(&self) -> bool {
+        self.profile.is_none()
+            && self.context.is_none()
+            && self.documents.is_empty()
+            && self.relations.is_empty()
+            && self.review.is_empty()
+    }
+}
+
+impl ReviewItem {
+    /// Best-effort human summary for the review card.
+    pub fn summary(&self) -> String {
+        for key in ["new_text", "old_text", "reason", "query"] {
+            if let Some(text) = self.payload.get(key).and_then(|v| v.as_str()) {
+                if !text.trim().is_empty() {
+                    return text.trim().to_string();
+                }
+            }
+        }
+        self.memory_id
+            .clone()
+            .or_else(|| self.relation_id.clone())
+            .unwrap_or_else(|| self.id.clone())
+    }
+}
+
 impl Default for Conn {
     fn default() -> Self {
         Conn::Unknown

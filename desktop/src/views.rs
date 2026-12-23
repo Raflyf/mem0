@@ -6,12 +6,14 @@ use eframe::egui::{
 };
 
 pub mod entities;
+pub mod intel;
 pub mod memories;
 pub mod overview;
 pub mod requests;
 pub mod settings;
 
 pub use entities::{entities, entity_drawer};
+pub use intel::intel;
 pub use memories::{memories, memory_drawer};
 pub use overview::overview;
 pub use requests::requests;
@@ -65,10 +67,17 @@ pub fn masthead(ui: &mut Ui, eyebrow: &str, title: &str, right: &str) {
         mono_id(8.2),
         col_accent_dim(),
     );
+    // Keep the title and the right-hand meta from colliding on narrow windows.
+    let right_room = if right.is_empty() {
+        0.0
+    } else {
+        (rect.width() * 0.38).clamp(90.0, 320.0)
+    };
+    let title_room = (rect.width() - 10.0 - right_room).max(80.0);
     p.text(
         Pos2::new(rect.left() + 2.0, rect.top() + 14.0),
         egui::Align2::LEFT_TOP,
-        title,
+        truncate(title, fit_chars(title_room, 24.0)),
         disp(24.0, col_text()),
         col_text(),
     );
@@ -76,7 +85,7 @@ pub fn masthead(ui: &mut Ui, eyebrow: &str, title: &str, right: &str) {
         p.text(
             Pos2::new(rect.right() - 2.0, rect.center().y + 5.0),
             egui::Align2::RIGHT_CENTER,
-            right.to_uppercase(),
+            truncate(&right.to_uppercase(), fit_chars(right_room, 8.4)),
             mono_id(8.4),
             col_faint(),
         );
@@ -95,10 +104,17 @@ pub fn section_head(ui: &mut Ui, tag: &str, title: &str, right: &str) -> Rect {
         col_accent_dim(),
         false,
     );
+    let right_room = if right.is_empty() {
+        0.0
+    } else {
+        (rect.width() * 0.34).clamp(70.0, 260.0)
+    };
+    let title_x = tag_rect.right() + 8.0;
+    let title_room = (rect.right() - 8.0 - right_room - title_x).max(60.0);
     p.text(
-        Pos2::new(tag_rect.right() + 8.0, rect.center().y - 0.5),
+        Pos2::new(title_x, rect.center().y - 0.5),
         egui::Align2::LEFT_CENTER,
-        title,
+        truncate(title, fit_chars(title_room, 13.2)),
         disp(13.2, col_text()),
         col_text(),
     );
@@ -106,7 +122,7 @@ pub fn section_head(ui: &mut Ui, tag: &str, title: &str, right: &str) -> Rect {
         p.text(
             Pos2::new(rect.right(), rect.center().y - 0.5),
             egui::Align2::RIGHT_CENTER,
-            right.to_uppercase(),
+            truncate(&right.to_uppercase(), fit_chars(right_room, 8.0)),
             mono_id(8.0),
             col_faint(),
         );
@@ -186,9 +202,12 @@ pub fn filter_input(ui: &mut Ui, tag: &str, hint: &str, text: &mut String, width
 
 /// Flat ghost button.
 pub fn ghost_button(ui: &mut Ui, label: &str, active: bool) -> Response {
+    // Lay the text out with PLACEHOLDER so `Painter::galley` can apply the
+    // animated fallback color. Laying it out with a concrete color made the
+    // label ignore hover/active states (dim text on an accent fill).
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_string(), mono_id(9.2), col_dim());
+        .layout_no_wrap(label.to_string(), mono_id(9.2), Color32::PLACEHOLDER);
     let size = Vec2::new(galley.size().x + 20.0, 28.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let p = ui.painter_at(rect);
@@ -211,11 +230,8 @@ pub fn ghost_button(ui: &mut Ui, label: &str, active: bool) -> Response {
         Stroke::new(1.0, stroke),
         egui::StrokeKind::Inside,
     );
-    let txt = lerp_color(
-        lerp_color(col_dim(), col_text(), hover_t),
-        col_on_accent(),
-        active_t,
-    );
+    let base_txt = lerp_color(col_text(), Color32::WHITE, hover_t * 0.35);
+    let txt = lerp_color(base_txt, col_on_accent(), active_t);
     p.galley(rect.center() - galley.size() / 2.0, galley, txt);
     resp
 }
@@ -254,17 +270,19 @@ pub fn kv_row(ui: &mut Ui, key: &str, value: &str) {
     let w = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::hover());
     let p = ui.painter_at(rect);
+    let key_room = (w * 0.38).clamp(60.0, 220.0);
+    let value_room = (w - key_room - 12.0).max(40.0);
     p.text(
         Pos2::new(rect.left(), rect.center().y),
         egui::Align2::LEFT_CENTER,
-        key.to_uppercase(),
+        truncate(&key.to_uppercase(), fit_chars(key_room, 8.0)),
         mono_id(8.0),
         col_faint(),
     );
     p.text(
         Pos2::new(rect.right(), rect.center().y),
         egui::Align2::RIGHT_CENTER,
-        value,
+        truncate(value, fit_chars(value_room, 9.6)),
         mono_id(9.6),
         col_text(),
     );

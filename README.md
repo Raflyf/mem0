@@ -42,10 +42,10 @@ There is no Electron, browser runtime or cloud dependency on the desktop side: `
 
 | Area | What you get |
 |---|---|
-| **Desktop monitor** | Native Rust/egui console: Overview, Memories, Requests, Entities and Settings views with inspector drawers, filters, kind facets, copy actions, six live themes and in-app update popup |
+| **Desktop monitor** | Native Rust/egui console: Overview, Memories, Requests, Entities, Intel and Settings views with inspector drawers, filters, kind facets, copy actions, six live themes and in-app update popup |
 | **Windows polish** | Branded multi-resolution icon and version metadata embedded in the EXE (Task Manager, Explorer, Start Menu), clipboard paste in every field, inline validation and typed toast notifications |
 | **Installer** | Branded WiX v5 `Mem0Setup.msi` with custom carbon/lime welcome, progress, finish, maintenance and remove-confirmation dialogs; portable ZIP also published |
-| **Gateway** | FastAPI compatibility layer in front of the official Mem0 API: Bearer auth, `/health`, stats, paginated memories/entities/requests, search aliases, request history and `/configure` caching |
+| **Gateway** | FastAPI compatibility layer in front of the official Mem0 API: Bearer auth, `/health`, stats, paginated memories/entities/requests, search enrichment, read-model without the 1000-row cap, profile/context, documents, relations/review queue, semantic forget, scoped keys and audit |
 | **Self-hosted stack** | Docker Compose deployment for Debian/Ubuntu VPS: official Mem0 API + dashboard, pgvector Postgres, multi-key LLM/embedding fallback proxy and systemd gateway unit |
 | **Release pipeline** | GitHub Actions builds the release binary, MSI and portable ZIP on Windows and publishes them to GitHub Releases |
 
@@ -53,14 +53,15 @@ There is no Electron, browser runtime or cloud dependency on the desktop side: `
 
 ### Mem0 Monitor (desktop)
 
-- **Five focused views**
+- **Six focused views**
   - **Overview `1`** - live connection/latency, 14-day write activity chart with per-day hover counts, latest captures, gateway signal panel, InstaBox VPS telemetry and ingest mix by agent.
   - **Memories `2`** - searchable ledger with user/agent/app/kind filters and sort modes; click a record to open the inspector with metadata JSON and copy actions.
   - **Requests `3`** - request trace with method/status filters, log-scale latency bars, and a click-through inspector with timestamp, auth type, latency rank and path/id copy actions.
   - **Entities `4`** - facet distribution plus sortable entity index; select an entity to see memory share and linked records.
-  - **Settings `5`** - validated settings form for gateway URL, API key, optional InstaBox VPS telemetry and refresh behaviour, plus the live Appearance theme picker and Updates card with **CHECK FOR UPDATES**.
+  - **Intel `5`** - gateway intelligence panel: static/dynamic profile, organisation and scope context, pending review queue with approve/decline, relation suggestions and indexed documents.
+  - **Settings `6`** - validated settings form for gateway URL, API key, optional InstaBox VPS telemetry and refresh behaviour, plus the live Appearance theme picker and Updates card with **CHECK FOR UPDATES**.
 - **First-run flow** - with no saved gateway URL, the app opens on Settings and focuses the Gateway URL field. Saving validates URL scheme and required fields inline before reconnecting.
-- **Clipboard and keyboard** - `Ctrl+V` pastes into any text field (via the native `arboard` clipboard backend), `Enter` saves from a field, `1`-`5` switch views, `/` focuses memory search, `R` refreshes and `Esc` closes the inspector.
+- **Clipboard and keyboard** - `Ctrl+V` pastes into any text field (via the native `arboard` clipboard backend), `Enter` saves from a field, `1`-`6` switch views, `/` focuses memory search, `R` refreshes and `Esc` closes the inspector.
 - **Clean feedback** - typed toast notifications (success / info / warning / error) with slide-and-fade motion and optional actions such as **OPEN SETTINGS** or **RETRY**; copy buttons confirm with a toast; gateway errors map to actionable banners instead of silent failures.
 - **Six live themes** - Graphite Sage (calm carbon/sage default), AMOLED Noir (true black), Acrylic Glass (real Windows acrylic blur with custom tint presets and hex input), Sakura Blossom (dark plum with drifting petals), Midnight Sapphire (deep navy with twinkling stars and occasional shooting stars) and Cafe Ember (warm espresso with rising embers). Switching themes eases colours over 0.4 s; ambient motion can be turned off and pauses when the window is hidden.
 - **In-app updates** - a silent GitHub Releases check runs on launch; when a newer version exists, a native modal opens with release notes and MSI, portable ZIP and release-page buttons. Dismissing remembers the version so the popup only appears again for a newer release or a manual check. `--check-update` exposes the same check as JSON.
@@ -96,7 +97,7 @@ Linux VPS
 ├── deploy/                     Docker Compose stack, Dockerfile, systemd unit, env template
 ├── desktop/                    Native Rust/egui monitor (Windows x64 primary target)
 │   ├── build.rs                Embeds the branded .ico + VERSIONINFO into the EXE
-│   ├── Cargo.toml              mem0-monitor 0.1.2 (eframe 0.38, clipboard + links features)
+│   ├── Cargo.toml              mem0-monitor 0.1.3 (eframe 0.38, clipboard + links features)
 │   └── src/                    api, ambient, config, model, theme, update, widgets, app, views/
 ├── gateway/                    Compatibility gateway (server.py), LLM proxy, env template
 ├── packaging/
@@ -182,7 +183,20 @@ MEM0_HISTORY_DB_PATH=/opt/mem0/official/history/history.db
 MEM0_UPSTREAM_TIMEOUT=110
 # Cache TTL for upstream GET /configure calls, seconds (default 900)
 MEM0_CONFIG_CACHE_TTL=900
+
+# Optional intelligence layer (see gateway/.env.example for every toggle)
+MEM0_DB_DSN=postgresql://mem0_gateway:<password>@127.0.0.1:8432/postgres
+MEM0_EMBED_URL=http://127.0.0.1:8011
+MEM0_EMBED_DIMS=1024
+MEM0_READ_CACHE_TTL=20
+MEM0_DREAMING_ENABLED=false
 ```
+
+`MEM0_DB_DSN` is optional: without it the gateway still boots and falls back to the
+upstream list endpoint (capped at 1000 rows) plus a local SQLite extension store.
+With it, `GET /v1/memories/` reads `public.memories` directly and the gateway keeps
+its extension tables in the `mem0_ext` schema. A dedicated login role only needs
+`SELECT` on `public.memories` and ownership of `mem0_ext`.
 
 Generate secrets with `openssl rand -hex 32` and keep both files out of git.
 
@@ -209,6 +223,17 @@ All `/v1/*`, `/v2/*` and `/v3/*` routes require `Authorization: Bearer <MEM0_SER
 | `GET /v1/requests/` | Paginated request log from the official admin API |
 | `GET /v1/entities/`, `GET /v2/entities/`, `DELETE /v1/entities/{entity_type}/{entity_id}/`, `DELETE /v2/entities/{entity_type}/{entity_id}/` | Entity views and deletes |
 | `DELETE /v1/memories/` | Bulk delete |
+| `GET/PUT/DELETE /v1/context/`, `/v1/context/org/`, `/v1/context/scope/` | Organisation/scope context injected into `add` prompts |
+| `GET/POST /v1/profile/` | Deterministic static/dynamic profile with buckets (no LLM call), cached per scope |
+| `POST/GET/DELETE /v1/documents/`, `POST /v1/documents/search/` | RAG-lite document chunking with the local embedder and pgvector/lexical hybrid search |
+| `GET /v1/relations/`, `GET /v1/memories/{id}/relations/`, `POST /v1/relations/{id}/review/` | Relation suggestions (`updates`, `duplicate`, `extends`, `derives`, `linked`) and review decisions |
+| `GET /v1/review/`, `POST /v1/review/{id}/` | Review queue for relation and duplicate suggestions |
+| `POST /v1/forget/preview/` (dry run), `POST /v1/forget/execute/` | Two-step semantic forget: preview returns candidate ids in a token; execution requires `confirm: true` and deletes only previewed ids |
+| `GET /v1/graph/`, `GET /v1/audit/`, `GET/POST/DELETE /v1/access/keys/`, `GET/POST /v1/dreaming/status/`, `POST /v1/dreaming/run/` | Relation graph, master-only audit log, hashed scoped API keys and opt-in consolidation worker |
+
+Search responses are enriched without extra LLM calls: superseded/declined memories are filtered, near-duplicates are dropped (shingle Jaccard), kinds are diversified, fresh dynamic kinds get a recency boost, and `max_chars`, `max_total_chars`, `compact`, `dedupe`, `diversity`, `recency_boost` and `include.related` are honoured. `search_mode` accepts `memories`, `chunks` or `hybrid` (RRF merge). If upstream search fails the gateway answers `503` with `Retry-After: 5` instead of a misleadingly empty result.
+
+Scoped keys (`m0k_...`) are stored as SHA-256 hashes with least-privilege scopes (`read`, `write`, `delete`, `admin`) and optional `user_id`/`app_id` restrictions; the master `MEM0_SERVER_API_KEY` keeps full access. Every mutating call and every scoped-key operation is recorded in `audit_log`.
 
 The gateway caches successful upstream `GET /configure` responses for `MEM0_CONFIG_CACHE_TTL` seconds (default 900) and invalidates the cache on successful `POST /configure`, avoiding repeated upstream calls on every request.
 
@@ -241,7 +266,7 @@ Settings are stored at `%APPDATA%\Mem0Monitor\config.json`. The portable ZIP con
 
 | Key | Action |
 |---|---|
-| `1` - `5` | Switch between Overview, Memories, Requests, Entities and Settings |
+| `1` - `6` | Switch between Overview, Memories, Requests, Entities, Intel and Settings |
 | `/` | Focus memory search |
 | `R` | Refresh now |
 | `Enter` | Save from a Settings field |
@@ -327,6 +352,9 @@ Both asset scripts require Python 3 with Pillow (`pip install pillow`).
 - Keep the upstream API (`127.0.0.1:8888`) and Postgres (`127.0.0.1:8432`) private.
 - Terminate TLS at a reverse proxy; do not send Bearer tokens over plain HTTP outside localhost.
 - Rotate any credential that was ever pasted into logs or chat.
+- Scope keys for agents: issue `m0k_...` keys with only `read`/`write` and `user_id`/`app_id` restrictions; only the master key can read `/v1/audit/` or manage keys.
+- The gateway's Postgres role only needs `SELECT` on `public.memories` plus ownership of `mem0_ext`; never reuse the upstream superuser in `MEM0_DB_DSN`.
+- The optional dreaming worker never deletes or merges memories: it only creates review suggestions and is disabled by default.
 
 ## Troubleshooting
 
