@@ -9,46 +9,46 @@ use std::f32::consts::{FRAC_PI_2, TAU};
 
 pub fn kind_color(kind: &str) -> Color32 {
     match kind {
-        "error_resolution" => RED,
-        "decision" => CYAN,
-        "implementation" => LIME,
-        "verification" => MINT,
-        "session_summary" | "session_digest" => GOLD,
-        "auto_capture" => LIME,
-        "user" => MINT,
-        "agent" => GOLD,
-        "app" => CYAN,
-        "run" => CORAL,
-        _ => DIM,
+        "error_resolution" => col_red(),
+        "decision" => col_cyan(),
+        "implementation" => col_accent(),
+        "verification" => col_mint(),
+        "session_summary" | "session_digest" => col_gold(),
+        "auto_capture" => col_accent(),
+        "user" => col_mint(),
+        "agent" => col_gold(),
+        "app" => col_cyan(),
+        "run" => col_coral(),
+        _ => col_dim(),
     }
 }
 
 pub fn status_color(code: u16) -> Color32 {
     match code {
-        200..=299 => MINT,
-        300..=399 => CYAN,
-        400..=499 => GOLD,
-        _ => RED,
+        200..=299 => col_mint(),
+        300..=399 => col_cyan(),
+        400..=499 => col_gold(),
+        _ => col_red(),
     }
 }
 
 pub fn method_color(method: &str) -> Color32 {
     match method.to_uppercase().as_str() {
-        "GET" => MINT,
-        "POST" => LIME,
-        "PUT" | "PATCH" => GOLD,
-        "DELETE" => RED,
-        _ => DIM,
+        "GET" => col_mint(),
+        "POST" => col_accent(),
+        "PUT" | "PATCH" => col_gold(),
+        "DELETE" => col_red(),
+        _ => col_dim(),
     }
 }
 
 pub fn latency_color(ms: f64) -> Color32 {
     if ms >= 1000.0 {
-        RED
+        col_red()
     } else if ms >= 300.0 {
-        GOLD
+        col_gold()
     } else {
-        LIME_DIM
+        col_accent_dim()
     }
 }
 
@@ -58,13 +58,20 @@ pub fn refresh_ring(ui: &mut Ui, loading: bool, progress: f32, now: f32) -> Resp
     let p = ui.painter_at(rect);
     let c = rect.center();
     if resp.hovered() {
-        p.circle_filled(c, 16.0, CARD_HI);
+        p.circle_filled(c, 16.0, col_card_hi());
     }
-    p.circle_stroke(c, 13.0, Stroke::new(1.2, RULE));
+    p.circle_stroke(c, 13.0, Stroke::new(1.2, col_rule()));
     if loading {
         let a = now * 5.5;
-        draw_arc(&p, c, 13.0, a, a + 2.1, Stroke::new(1.8, LIME));
-        draw_arc(&p, c, 13.0, a + 2.8, a + 3.4, Stroke::new(1.8, tint(LIME, 90)));
+        draw_arc(&p, c, 13.0, a, a + 2.1, Stroke::new(1.8, col_accent()));
+        draw_arc(
+            &p,
+            c,
+            13.0,
+            a + 2.8,
+            a + 3.4,
+            Stroke::new(1.8, tint(col_accent(), 90)),
+        );
     } else {
         let frac = (1.0 - progress).clamp(0.0, 1.0);
         if frac > 0.01 {
@@ -74,10 +81,14 @@ pub fn refresh_ring(ui: &mut Ui, loading: bool, progress: f32, now: f32) -> Resp
                 13.0,
                 -FRAC_PI_2,
                 -FRAC_PI_2 + frac * TAU,
-                Stroke::new(1.8, LIME),
+                Stroke::new(1.8, col_accent()),
             );
         }
-        let col = if resp.hovered() { LIME } else { TEXT };
+        let col = if resp.hovered() {
+            col_accent()
+        } else {
+            col_text()
+        };
         draw_arc(&p, c, 5.2, 0.7, 5.1, Stroke::new(1.4, col));
         let a = 5.1f32;
         let tip = c + Vec2::new(a.cos(), a.sin()) * 5.2;
@@ -97,29 +108,48 @@ pub fn requests_header(ui: &mut Ui) {
     let w = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 24.0), Sense::hover());
     let p = ui.painter_at(rect);
-    p.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, RULE));
+    p.hline(
+        rect.x_range(),
+        rect.bottom() - 0.5,
+        Stroke::new(1.0, col_rule()),
+    );
     let y = rect.center().y;
-    paint_caps(&p, egui::pos2(rect.left() + REQ_TIME_X, y - 4.0), "time", FAINT);
-    paint_caps(&p, egui::pos2(rect.left() + REQ_METHOD_X, y - 4.0), "method", FAINT);
-    paint_caps(&p, egui::pos2(rect.left() + REQ_PATH_X, y - 4.0), "path", FAINT);
+    paint_caps(
+        &p,
+        egui::pos2(rect.left() + REQ_TIME_X, y - 4.0),
+        "time",
+        col_faint(),
+    );
+    paint_caps(
+        &p,
+        egui::pos2(rect.left() + REQ_METHOD_X, y - 4.0),
+        "method",
+        col_faint(),
+    );
+    paint_caps(
+        &p,
+        egui::pos2(rect.left() + REQ_PATH_X, y - 4.0),
+        "path",
+        col_faint(),
+    );
     paint_caps(
         &p,
         egui::pos2(rect.right() - REQ_RIGHT_STATUS, y - 4.0),
         "status",
-        FAINT,
+        col_faint(),
     );
     paint_caps(
         &p,
         egui::pos2(rect.right() - 130.0, y - 4.0),
         "latency",
-        FAINT,
+        col_faint(),
     );
     p.text(
         egui::pos2(rect.right() - REQ_RIGHT_TEXT, y),
         Align2::RIGHT_CENTER,
         "ms",
         mono_id(8.8),
-        FAINT,
+        col_faint(),
     );
 }
 
@@ -128,12 +158,12 @@ pub fn request_row(ui: &mut Ui, r: &RequestLog, max_latency: f64) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click());
     let p = ui.painter_at(rect);
     if resp.hovered() {
-        p.rect_filled(rect, CornerRadius::same(3), CARD);
+        p.rect_filled(rect, CornerRadius::same(3), col_card());
     }
     p.hline(
         rect.x_range(),
         rect.bottom() - 0.5,
-        Stroke::new(1.0, RULE_SOFT),
+        Stroke::new(1.0, col_rule_soft()),
     );
     let y = rect.center().y;
     p.text(
@@ -141,7 +171,7 @@ pub fn request_row(ui: &mut Ui, r: &RequestLog, max_latency: f64) -> Response {
         Align2::LEFT_CENTER,
         fmt_time_hms(r.created_at.as_deref()),
         mono_id(10.2),
-        DIM,
+        col_dim(),
     );
     p.text(
         egui::pos2(rect.left() + REQ_METHOD_X, y),
@@ -156,7 +186,7 @@ pub fn request_row(ui: &mut Ui, r: &RequestLog, max_latency: f64) -> Response {
         Align2::LEFT_CENTER,
         truncate(&r.path, fit_chars(path_max, 11.0)),
         mono_id(10.8),
-        TEXT,
+        col_text(),
     );
     let status_x = rect.right() - REQ_RIGHT_STATUS;
     let sc = status_color(r.status_code);
@@ -174,7 +204,7 @@ pub fn request_row(ui: &mut Ui, r: &RequestLog, max_latency: f64) -> Response {
         egui::pos2(bar_left, y - 2.0),
         Vec2::new(bar_right - bar_left, 4.0),
     );
-    p.rect_filled(track, CornerRadius::same(2), RULE_SOFT);
+    p.rect_filled(track, CornerRadius::same(2), col_rule_soft());
     let frac = if max_latency > 1.0 {
         ((1.0 + r.latency_ms.max(0.0)).ln() / (1.0 + max_latency).ln()).clamp(0.0, 1.0) as f32
     } else {
@@ -182,10 +212,7 @@ pub fn request_row(ui: &mut Ui, r: &RequestLog, max_latency: f64) -> Response {
     };
     let fill_w = ((bar_right - bar_left) * frac).max(if r.latency_ms > 0.0 { 3.0 } else { 0.0 });
     if fill_w > 0.0 {
-        let fill = egui::Rect::from_min_size(
-            egui::pos2(bar_left, y - 2.0),
-            Vec2::new(fill_w, 4.0),
-        );
+        let fill = egui::Rect::from_min_size(egui::pos2(bar_left, y - 2.0), Vec2::new(fill_w, 4.0));
         p.rect_filled(fill, CornerRadius::same(2), latency_color(r.latency_ms));
     }
     p.text(
@@ -196,7 +223,7 @@ pub fn request_row(ui: &mut Ui, r: &RequestLog, max_latency: f64) -> Response {
         if r.latency_ms >= 300.0 {
             latency_color(r.latency_ms)
         } else {
-            DIM
+            col_dim()
         },
     );
     resp
@@ -206,12 +233,26 @@ pub fn entities_header(ui: &mut Ui) {
     let w = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 24.0), Sense::hover());
     let p = ui.painter_at(rect);
-    p.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, RULE));
+    p.hline(
+        rect.x_range(),
+        rect.bottom() - 0.5,
+        Stroke::new(1.0, col_rule()),
+    );
     let y = rect.center().y - 4.0;
-    paint_caps(&p, egui::pos2(rect.left() + 12.0, y), "type", FAINT);
-    paint_caps(&p, egui::pos2(rect.left() + 86.0, y), "entity", FAINT);
-    paint_caps(&p, egui::pos2(rect.right() - 234.0, y), "memories", FAINT);
-    paint_caps(&p, egui::pos2(rect.right() - 86.0, y), "updated", FAINT);
+    paint_caps(&p, egui::pos2(rect.left() + 12.0, y), "type", col_faint());
+    paint_caps(&p, egui::pos2(rect.left() + 86.0, y), "entity", col_faint());
+    paint_caps(
+        &p,
+        egui::pos2(rect.right() - 234.0, y),
+        "memories",
+        col_faint(),
+    );
+    paint_caps(
+        &p,
+        egui::pos2(rect.right() - 86.0, y),
+        "updated",
+        col_faint(),
+    );
 }
 
 pub fn entity_row(ui: &mut Ui, e: &Entity, max_count: u64) -> Response {
@@ -219,12 +260,12 @@ pub fn entity_row(ui: &mut Ui, e: &Entity, max_count: u64) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 42.0), Sense::click());
     let p = ui.painter_at(rect);
     if resp.hovered() {
-        p.rect_filled(rect, CornerRadius::same(3), CARD);
+        p.rect_filled(rect, CornerRadius::same(3), col_card());
     }
     p.hline(
         rect.x_range(),
         rect.bottom() - 0.5,
-        Stroke::new(1.0, RULE_SOFT),
+        Stroke::new(1.0, col_rule_soft()),
     );
     let y = rect.center().y;
     let kind = e.kind.as_deref().unwrap_or("node");
@@ -242,7 +283,7 @@ pub fn entity_row(ui: &mut Ui, e: &Entity, max_count: u64) -> Response {
         Align2::LEFT_CENTER,
         truncate(name, fit_chars(name_max, 12.0)),
         mono_id(11.8),
-        TEXT,
+        col_text(),
     );
     let count = e.total_memories.unwrap_or(0);
     let bar_right = rect.right() - 152.0;
@@ -251,7 +292,7 @@ pub fn entity_row(ui: &mut Ui, e: &Entity, max_count: u64) -> Response {
         egui::pos2(bar_left, y - 2.0),
         Vec2::new(bar_right - bar_left, 4.0),
     );
-    p.rect_filled(track, CornerRadius::same(2), RULE_SOFT);
+    p.rect_filled(track, CornerRadius::same(2), col_rule_soft());
     let frac = if max_count > 0 {
         (count as f32 / max_count as f32).clamp(0.0, 1.0)
     } else {
@@ -269,7 +310,7 @@ pub fn entity_row(ui: &mut Ui, e: &Entity, max_count: u64) -> Response {
         Align2::RIGHT_CENTER,
         fmt_count(count),
         mono_id(10.8),
-        TEXT,
+        col_text(),
     );
     let updated = parse_iso(e.updated_at.as_deref())
         .map(|d| d.format("%b %d, %H:%M").to_string())
@@ -279,7 +320,7 @@ pub fn entity_row(ui: &mut Ui, e: &Entity, max_count: u64) -> Response {
         Align2::RIGHT_CENTER,
         updated,
         mono_id(9.6),
-        DIM,
+        col_dim(),
     );
     resp
 }
@@ -290,22 +331,22 @@ pub fn memory_row(ui: &mut Ui, m: &Memory, selected: bool) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 56.0), Sense::click());
     let p = ui.painter_at(rect);
     if selected {
-        p.rect_filled(rect, CornerRadius::same(4), CARD_HI);
+        p.rect_filled(rect, CornerRadius::same(4), col_card_hi());
         p.rect_filled(
             egui::Rect::from_min_size(
                 rect.left_top() + Vec2::new(0.0, 6.0),
                 Vec2::new(2.0, rect.height() - 12.0),
             ),
             CornerRadius::same(1),
-            LIME,
+            col_accent(),
         );
     } else if resp.hovered() {
-        p.rect_filled(rect, CornerRadius::same(4), CARD);
+        p.rect_filled(rect, CornerRadius::same(4), col_card());
     }
     p.hline(
         rect.x_range(),
         rect.bottom() - 0.5,
-        Stroke::new(1.0, RULE_SOFT),
+        Stroke::new(1.0, col_rule_soft()),
     );
     let dt = parse_iso(m.created_at.as_deref());
     let (hm, md) = match dt {
@@ -317,19 +358,19 @@ pub fn memory_row(ui: &mut Ui, m: &Memory, selected: bool) -> Response {
         Align2::LEFT_CENTER,
         hm,
         mono_id(12.6),
-        if selected { LIME } else { TEXT },
+        if selected { col_accent() } else { col_text() },
     );
     p.text(
         egui::pos2(rect.left() + 12.0, rect.top() + 38.0),
         Align2::LEFT_CENTER,
         md,
         mono_id(8.8),
-        FAINT,
+        col_faint(),
     );
     p.vline(
         rect.left() + 78.0,
         Rangef::new(rect.top() + 10.0, rect.bottom() - 10.0),
-        Stroke::new(1.0, RULE_SOFT),
+        Stroke::new(1.0, col_rule_soft()),
     );
     let kind = meta_str(m, "kind")
         .or_else(|| meta_str(m, "type"))
@@ -348,8 +389,8 @@ pub fn memory_row(ui: &mut Ui, m: &Memory, selected: bool) -> Response {
         egui::pos2(text_x, rect.top() + 20.0),
         Align2::LEFT_CENTER,
         truncate(&m.memory, fit_chars(text_w, 12.2)),
-        disp(12.2, TEXT),
-        TEXT,
+        disp(12.2, col_text()),
+        col_text(),
     );
     let mut parts: Vec<String> = Vec::new();
     if let Some(v) = &m.user_id {
@@ -372,7 +413,7 @@ pub fn memory_row(ui: &mut Ui, m: &Memory, selected: bool) -> Response {
             fit_chars(rect.right() - 12.0 - text_x, 9.0),
         ),
         mono_id(8.9),
-        FAINT,
+        col_faint(),
     );
     resp
 }
@@ -383,12 +424,12 @@ pub fn overview_memory_row(ui: &mut Ui, idx: usize, m: &Memory) -> Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 38.0), Sense::click());
     let p = ui.painter_at(rect);
     if resp.hovered() {
-        p.rect_filled(rect, CornerRadius::same(3), CARD);
+        p.rect_filled(rect, CornerRadius::same(3), col_card());
     }
     p.hline(
         rect.x_range(),
         rect.bottom() - 0.5,
-        Stroke::new(1.0, RULE_SOFT),
+        Stroke::new(1.0, col_rule_soft()),
     );
     let y = rect.center().y;
     p.text(
@@ -396,7 +437,7 @@ pub fn overview_memory_row(ui: &mut Ui, idx: usize, m: &Memory) -> Response {
         Align2::LEFT_CENTER,
         format!("{:02}", idx + 1),
         mono_id(8.6),
-        FAINT,
+        col_faint(),
     );
     let time = parse_iso(m.created_at.as_deref())
         .map(|d| d.format("%H:%M").to_string())
@@ -406,24 +447,24 @@ pub fn overview_memory_row(ui: &mut Ui, idx: usize, m: &Memory) -> Response {
         Align2::LEFT_CENTER,
         time,
         mono_id(10.4),
-        LIME,
+        col_accent(),
     );
     let kind = meta_str(m, "kind")
         .or_else(|| meta_str(m, "type"))
         .unwrap_or("record");
-    p.circle_filled(
-        egui::pos2(rect.left() + 78.0, y),
-        2.4,
-        kind_color(kind),
-    );
+    p.circle_filled(egui::pos2(rect.left() + 78.0, y), 2.4, kind_color(kind));
     let tx = rect.left() + 90.0;
     let tw = (rect.right() - 12.0 - tx).max(80.0);
     p.text(
         egui::pos2(tx, y),
         Align2::LEFT_CENTER,
         truncate(&m.memory, fit_chars(tw, 11.8)),
-        disp(11.8, TEXT),
-        if resp.hovered() { TEXT } else { DIM },
+        disp(11.8, col_text()),
+        if resp.hovered() {
+            col_text()
+        } else {
+            col_dim()
+        },
     );
     resp
 }
@@ -454,7 +495,14 @@ pub fn activity_chart(ui: &mut Ui, snap: &Snapshot, width: f32, height: f32) {
         p.hline(
             rect.x_range(),
             y,
-            Stroke::new(1.0, if frac == 0.0 { RULE } else { RULE_SOFT }),
+            Stroke::new(
+                1.0,
+                if frac == 0.0 {
+                    col_rule()
+                } else {
+                    col_rule_soft()
+                },
+            ),
         );
     }
     let gap = 4.0;
@@ -462,7 +510,8 @@ pub fn activity_chart(ui: &mut Ui, snap: &Snapshot, width: f32, height: f32) {
     let mut hovered: Option<(usize, NaiveDate, u32)> = None;
     if let Some(pos) = resp.hover_pos() {
         if rect.contains(pos) {
-            let idx = (((pos.x - rect.left()) / (bar_w + gap)).floor() as isize).clamp(0, 13) as usize;
+            let idx =
+                (((pos.x - rect.left()) / (bar_w + gap)).floor() as isize).clamp(0, 13) as usize;
             hovered = Some((idx, start + Duration::days(idx as i64), counts[idx]));
         }
     }
@@ -474,20 +523,24 @@ pub fn activity_chart(ui: &mut Ui, snap: &Snapshot, width: f32, height: f32) {
             p.hline(
                 x..=(x + bar_w),
                 base_y - 1.5,
-                Stroke::new(1.6, if is_hover { LIME_DIM } else { RULE }),
+                Stroke::new(
+                    1.6,
+                    if is_hover {
+                        col_accent_dim()
+                    } else {
+                        col_rule()
+                    },
+                ),
             );
         } else {
             let h = ((count as f32 / max_count as f32) * (chart_h - 3.0)).max(4.0);
-            let bar = egui::Rect::from_min_size(
-                egui::pos2(x, base_y - h),
-                Vec2::new(bar_w, h),
-            );
+            let bar = egui::Rect::from_min_size(egui::pos2(x, base_y - h), Vec2::new(bar_w, h));
             let col = if is_hover {
-                LIME
+                col_accent()
             } else if i == 13 {
                 Color32::from_rgb(176, 209, 93)
             } else {
-                LIME_DIM
+                col_accent_dim()
             };
             p.rect_filled(bar, CornerRadius::same(2), col);
         }
@@ -498,7 +551,7 @@ pub fn activity_chart(ui: &mut Ui, snap: &Snapshot, width: f32, height: f32) {
                 Align2::CENTER_CENTER,
                 d.format("%d %b").to_string().to_uppercase(),
                 mono_id(7.6),
-                FAINT,
+                col_faint(),
             );
         }
     }
@@ -508,7 +561,7 @@ pub fn activity_chart(ui: &mut Ui, snap: &Snapshot, width: f32, height: f32) {
             ui.label(mono(
                 format!("{count} {}", if count == 1 { "write" } else { "writes" }),
                 12.0,
-                LIME,
+                col_accent(),
             ));
         });
     }
@@ -525,7 +578,11 @@ pub fn pager(
     let w = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 32.0), Sense::hover());
     let p = ui.painter_at(rect);
-    p.hline(rect.x_range(), rect.top() + 0.5, Stroke::new(1.0, RULE_SOFT));
+    p.hline(
+        rect.x_range(),
+        rect.top() + 0.5,
+        Stroke::new(1.0, col_rule_soft()),
+    );
     p.text(
         egui::pos2(rect.left() + 2.0, rect.center().y),
         Align2::LEFT_CENTER,
@@ -538,7 +595,7 @@ pub fn pager(
             pages
         ),
         mono_id(8.8),
-        DIM,
+        col_dim(),
     );
     let next_rect = egui::Rect::from_center_size(
         egui::pos2(rect.right() - 16.0, rect.center().y),
@@ -560,7 +617,11 @@ pub fn pager(
     let prev_resp = ui.interact(
         prev_rect,
         ui.id().with("pager_prev"),
-        if page > 0 { Sense::click() } else { Sense::hover() },
+        if page > 0 {
+            Sense::click()
+        } else {
+            Sense::hover()
+        },
     );
     for (r, resp, enabled, forward) in [
         (prev_rect, &prev_resp, page > 0, false),
@@ -570,20 +631,20 @@ pub fn pager(
         p.rect_filled(
             r,
             CornerRadius::same(3),
-            if hov { CARD_HI } else { CARD },
+            if hov { col_card_hi() } else { col_card() },
         );
         p.rect_stroke(
             r,
             CornerRadius::same(3),
-            Stroke::new(1.0, if hov { LIME } else { RULE }),
+            Stroke::new(1.0, if hov { col_accent() } else { col_rule() }),
             egui::StrokeKind::Inside,
         );
         let col = if !enabled {
-            FAINT
+            col_faint()
         } else if hov {
-            LIME
+            col_accent()
         } else {
-            TEXT
+            col_text()
         };
         let c = r.center();
         let dx = if forward { 2.5 } else { -2.5 };
@@ -607,11 +668,11 @@ pub fn empty_state(ui: &mut Ui, title: &str, hint: &str) {
     let w = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 132.0), Sense::hover());
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, CornerRadius::same(5), SURFACE);
+    p.rect_filled(rect, CornerRadius::same(5), col_surface());
     p.rect_stroke(
         rect,
         CornerRadius::same(5),
-        Stroke::new(1.0, RULE_SOFT),
+        Stroke::new(1.0, col_rule_soft()),
         egui::StrokeKind::Inside,
     );
     p.text(
@@ -619,14 +680,14 @@ pub fn empty_state(ui: &mut Ui, title: &str, hint: &str) {
         Align2::CENTER_CENTER,
         title.to_uppercase(),
         mono_id(10.5),
-        DIM,
+        col_dim(),
     );
     p.text(
         egui::pos2(rect.center().x, rect.center().y + 10.0),
         Align2::CENTER_CENTER,
         hint,
-        disp(11.5, FAINT),
-        FAINT,
+        disp(11.5, col_faint()),
+        col_faint(),
     );
 }
 
@@ -643,7 +704,11 @@ pub fn combo(
     } else {
         format!("{prefix} · {}", truncate(current, 11))
     };
-    let color = if current.is_empty() { DIM } else { LIME };
+    let color = if current.is_empty() {
+        col_dim()
+    } else {
+        col_accent()
+    };
     egui::ComboBox::from_id_salt(id)
         .selected_text(
             RichText::new(shown.to_uppercase())
@@ -653,17 +718,11 @@ pub fn combo(
         )
         .width(width)
         .show_ui(ui, |ui| {
-            if ui
-                .selectable_label(current.is_empty(), "All")
-                .clicked()
-            {
+            if ui.selectable_label(current.is_empty(), "All").clicked() {
                 current.clear();
             }
             for opt in options {
-                if ui
-                    .selectable_label(current == opt, opt.as_str())
-                    .clicked()
-                {
+                if ui.selectable_label(current == opt, opt.as_str()).clicked() {
                     *current = opt.clone();
                 }
             }

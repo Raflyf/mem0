@@ -42,7 +42,7 @@ There is no Electron, browser runtime or cloud dependency on the desktop side: `
 
 | Area | What you get |
 |---|---|
-| **Desktop monitor** | Native Rust/egui console: Overview, Memories, Requests, Entities and Settings views with inspector drawers, filters, copy actions and keyboard navigation |
+| **Desktop monitor** | Native Rust/egui console: Overview, Memories, Requests, Entities and Settings views with inspector drawers, filters, kind facets, copy actions, six live themes and in-app update popup |
 | **Windows polish** | Branded multi-resolution icon and version metadata embedded in the EXE (Task Manager, Explorer, Start Menu), clipboard paste in every field, inline validation and typed toast notifications |
 | **Installer** | Branded WiX v5 `Mem0Setup.msi` with custom carbon/lime welcome, progress, finish, maintenance and remove-confirmation dialogs; portable ZIP also published |
 | **Gateway** | FastAPI compatibility layer in front of the official Mem0 API: Bearer auth, `/health`, stats, paginated memories/entities/requests, search aliases, request history and `/configure` caching |
@@ -55,14 +55,16 @@ There is no Electron, browser runtime or cloud dependency on the desktop side: `
 
 - **Five focused views**
   - **Overview `1`** - live connection/latency, 14-day write activity chart with per-day hover counts, latest captures, gateway signal panel, InstaBox VPS telemetry and ingest mix by agent.
-  - **Memories `2`** - searchable ledger with user/agent/app filters and sort modes; click a record to open the inspector with metadata JSON and copy actions.
+  - **Memories `2`** - searchable ledger with user/agent/app/kind filters and sort modes; click a record to open the inspector with metadata JSON and copy actions.
   - **Requests `3`** - request trace with method/status filters, log-scale latency bars, and a click-through inspector with timestamp, auth type, latency rank and path/id copy actions.
   - **Entities `4`** - facet distribution plus sortable entity index; select an entity to see memory share and linked records.
-  - **Settings `5`** - validated settings form for gateway URL, API key, optional InstaBox VPS telemetry and refresh behaviour.
+  - **Settings `5`** - validated settings form for gateway URL, API key, optional InstaBox VPS telemetry and refresh behaviour, plus the live Appearance theme picker and Updates card with **CHECK FOR UPDATES**.
 - **First-run flow** - with no saved gateway URL, the app opens on Settings and focuses the Gateway URL field. Saving validates URL scheme and required fields inline before reconnecting.
 - **Clipboard and keyboard** - `Ctrl+V` pastes into any text field (via the native `arboard` clipboard backend), `Enter` saves from a field, `1`-`5` switch views, `/` focuses memory search, `R` refreshes and `Esc` closes the inspector.
 - **Clean feedback** - typed toast notifications (success / info / warning / error) with slide-and-fade motion and optional actions such as **OPEN SETTINGS** or **RETRY**; copy buttons confirm with a toast; gateway errors map to actionable banners instead of silent failures.
-- **Window and identity** - carbon/lime theme with the three-eye Mem0 mark; multi-resolution `.ico` and Windows version resource compiled into the binary by `desktop/build.rs`.
+- **Six live themes** - Graphite Sage (calm carbon/sage default), AMOLED Noir (true black), Acrylic Glass (real Windows acrylic blur with custom tint presets and hex input), Sakura Blossom (dark plum with drifting petals), Midnight Sapphire (deep navy with twinkling stars and occasional shooting stars) and Cafe Ember (warm espresso with rising embers). Switching themes eases colours over 0.4 s; ambient motion can be turned off and pauses when the window is hidden.
+- **In-app updates** - a silent GitHub Releases check runs on launch; when a newer version exists, a native modal opens with release notes and MSI, portable ZIP and release-page buttons. Dismissing remembers the version so the popup only appears again for a newer release or a manual check. `--check-update` exposes the same check as JSON.
+- **Smooth, light UI** - eased hover/active transitions on navigation, buttons, switches, chips and theme tiles; a single snapshot worker overlaps gateway and VPS requests and pauses polling while the window is hidden; repaints scale down to a calm 320 ms when nothing is animating. The three-eye Mem0 mark, multi-resolution `.ico` and Windows version resource come from `desktop/build.rs`.
 
 ### Branded installer and releases
 
@@ -94,8 +96,8 @@ Linux VPS
 ├── deploy/                     Docker Compose stack, Dockerfile, systemd unit, env template
 ├── desktop/                    Native Rust/egui monitor (Windows x64 primary target)
 │   ├── build.rs                Embeds the branded .ico + VERSIONINFO into the EXE
-│   ├── Cargo.toml              mem0-monitor 0.1.1 (eframe 0.38, clipboard feature)
-│   └── src/                    api, config, model, theme, widgets, app, views/
+│   ├── Cargo.toml              mem0-monitor 0.1.2 (eframe 0.38, clipboard + links features)
+│   └── src/                    api, ambient, config, model, theme, update, widgets, app, views/
 ├── gateway/                    Compatibility gateway (server.py), LLM proxy, env template
 ├── packaging/
 │   ├── assets/                 Icon generator + generated mem0.ico / mem0.png
@@ -258,7 +260,11 @@ The header refresh ring and the auto-refresh switch are also clickable. The auto
   "instabox_machine_id": "m_xxxxxxxxxxxx",
   "instabox_api_base": "https://api.instabox.sh",
   "refresh_secs": 30,
-  "auto_refresh": true
+  "auto_refresh": true,
+  "theme": "graphite",
+  "accent_hex": "#8AB4F8",
+  "ambient_motion": true,
+  "dismissed_update": ""
 }
 ```
 
@@ -268,10 +274,11 @@ When no config file exists yet, `MEM0_MONITOR_URL` and `MEM0_MONITOR_API_KEY` se
 
 ```powershell
 .\mem0-monitor.exe --selftest
+.\mem0-monitor.exe --check-update
 .\mem0-monitor.exe --version
 ```
 
-`--selftest` prints a JSON snapshot (connection, gateway version, memory count, request/entity counts, VPS state, latency, errors) and exits `0` when healthy, `2` otherwise. Useful for scripting and post-deploy verification.
+`--selftest` prints a JSON snapshot (app version, connection, gateway version, memory count, request/entity counts, VPS state, latency, errors) and exits `0` when healthy, `2` otherwise. `--check-update` prints the parsed GitHub Releases result (current/latest version, availability, release notes and asset URLs) and exits `0` on success or `2` on network/API errors. Useful for scripting and post-deploy verification.
 
 ### Build from source
 

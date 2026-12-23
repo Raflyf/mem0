@@ -4,9 +4,9 @@ use chrono::Local;
 use serde::de::DeserializeOwned;
 use std::time::{Duration, Instant};
 
-const MAX_MEMORY_PAGES: u32 = 10;
+const MAX_MEMORY_PAGES: u32 = 25;
 const MEMORY_PAGE_SIZE: u32 = 100;
-const MAX_ENTITY_PAGES: u32 = 5;
+const MAX_ENTITY_PAGES: u32 = 10;
 const REQUEST_LIMIT: u32 = 200;
 
 #[derive(Debug, Clone)]
@@ -36,7 +36,10 @@ impl Client {
 
     fn get_json<T: DeserializeOwned>(&self, path: &str) -> Result<T, ApiError> {
         let url = format!("{}{}", self.base, path);
-        let mut req = self.agent.get(&url).set("Accept", "application/json");
+        let mut req = self.agent.get(&url).set("Accept", "application/json").set(
+            "User-Agent",
+            concat!("mem0-monitor/", env!("CARGO_PKG_VERSION")),
+        );
         if !self.key.is_empty() {
             req = req.set("Authorization", &format!("Bearer {}", self.key));
         }
@@ -112,7 +115,10 @@ fn fetch_vps(cfg: &Config) -> (Option<VpsMachine>, Option<String>) {
         }
     };
     if !valid_url(base) {
-        return (None, Some("InstaBox API base must start with http:// or https://".to_string()));
+        return (
+            None,
+            Some("InstaBox API base must start with http:// or https://".to_string()),
+        );
     }
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(4))
@@ -128,8 +134,9 @@ fn fetch_vps(cfg: &Config) -> (Option<VpsMachine>, Option<String>) {
         Ok(response) => match response
             .into_string()
             .map_err(|err| err.to_string())
-            .and_then(|body| serde_json::from_str::<serde_json::Value>(&body).map_err(|err| err.to_string()))
-        {
+            .and_then(|body| {
+                serde_json::from_str::<serde_json::Value>(&body).map_err(|err| err.to_string())
+            }) {
             Ok(value) => {
                 let node = value
                     .get("machine")
@@ -212,12 +219,16 @@ pub fn fetch_snapshot(cfg: &Config) -> Snapshot {
     let started = Instant::now();
     let mut snap = Snapshot::default();
     let mut errors: Vec<String> = Vec::new();
-    let (vps, vps_error) = fetch_vps(cfg);
-    snap.vps = vps;
-    snap.vps_error = vps_error;
+    let vps_cfg = cfg.clone();
+    let vps_job = std::thread::spawn(move || fetch_vps(&vps_cfg));
 
     let base = cfg.trimmed_gateway();
     if base.is_empty() || !valid_url(&base) {
+        let (vps, vps_error) = vps_job
+            .join()
+            .unwrap_or_else(|_| (None, Some("VPS telemetry worker failed.".to_string())));
+        snap.vps = vps;
+        snap.vps_error = vps_error;
         snap.conn = Some(Conn::Offline);
         errors.push("Gateway URL is not configured.".to_string());
         snap.errors = errors;
@@ -231,6 +242,11 @@ pub fn fetch_snapshot(cfg: &Config) -> Snapshot {
         Ok(h) => Some(h),
         Err(err) => {
             if err.status == 0 {
+                let (vps, vps_error) = vps_job
+                    .join()
+                    .unwrap_or_else(|_| (None, Some("VPS telemetry worker failed.".to_string())));
+                snap.vps = vps;
+                snap.vps_error = vps_error;
                 snap.conn = Some(Conn::Offline);
                 errors.push(format!("Gateway unreachable: {}", err.message));
                 snap.errors = errors;
@@ -282,6 +298,11 @@ pub fn fetch_snapshot(cfg: &Config) -> Snapshot {
         snap.entities = fetch_entities(&client, &mut errors);
     }
 
+    let (vps, vps_error) = vps_job
+        .join()
+        .unwrap_or_else(|_| (None, Some("VPS telemetry worker failed.".to_string())));
+    snap.vps = vps;
+    snap.vps_error = vps_error;
     snap.errors = errors;
     snap.fetched_at = Some(Local::now());
     snap.latency_ms = started.elapsed().as_millis();

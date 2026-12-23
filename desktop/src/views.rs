@@ -19,16 +19,16 @@ pub use settings::settings;
 
 pub fn card() -> Frame {
     Frame::new()
-        .fill(SURFACE)
-        .stroke(Stroke::new(1.0, RULE_SOFT))
+        .fill(col_surface())
+        .stroke(Stroke::new(1.0, col_rule_soft()))
         .corner_radius(CornerRadius::same(7))
         .inner_margin(Margin::same(14))
 }
 
 pub fn inset() -> Frame {
     Frame::new()
-        .fill(INK)
-        .stroke(Stroke::new(1.0, RULE_SOFT))
+        .fill(col_ink())
+        .stroke(Stroke::new(1.0, col_rule_soft()))
         .corner_radius(CornerRadius::same(5))
         .inner_margin(Margin::same(10))
 }
@@ -63,14 +63,14 @@ pub fn masthead(ui: &mut Ui, eyebrow: &str, title: &str, right: &str) {
         egui::Align2::LEFT_TOP,
         eyebrow.to_uppercase(),
         mono_id(8.2),
-        LIME_DIM,
+        col_accent_dim(),
     );
     p.text(
         Pos2::new(rect.left() + 2.0, rect.top() + 14.0),
         egui::Align2::LEFT_TOP,
         title,
-        disp(24.0, TEXT),
-        TEXT,
+        disp(24.0, col_text()),
+        col_text(),
     );
     if !right.is_empty() {
         p.text(
@@ -78,7 +78,7 @@ pub fn masthead(ui: &mut Ui, eyebrow: &str, title: &str, right: &str) {
             egui::Align2::RIGHT_CENTER,
             right.to_uppercase(),
             mono_id(8.4),
-            FAINT,
+            col_faint(),
         );
     }
 }
@@ -92,15 +92,15 @@ pub fn section_head(ui: &mut Ui, tag: &str, title: &str, right: &str) -> Rect {
         &p,
         Pos2::new(rect.left(), rect.top() + 4.0),
         tag,
-        LIME_DIM,
+        col_accent_dim(),
         false,
     );
     p.text(
         Pos2::new(tag_rect.right() + 8.0, rect.center().y - 0.5),
         egui::Align2::LEFT_CENTER,
         title,
-        disp(13.2, TEXT),
-        TEXT,
+        disp(13.2, col_text()),
+        col_text(),
     );
     if !right.is_empty() {
         p.text(
@@ -108,7 +108,7 @@ pub fn section_head(ui: &mut Ui, tag: &str, title: &str, right: &str) -> Rect {
             egui::Align2::RIGHT_CENTER,
             right.to_uppercase(),
             mono_id(8.0),
-            FAINT,
+            col_faint(),
         );
     }
     rect
@@ -116,7 +116,7 @@ pub fn section_head(ui: &mut Ui, tag: &str, title: &str, right: &str) -> Rect {
 
 /// Small inline status pill drawn into a horizontal layout.
 pub fn chip(ui: &mut Ui, text: &str, color: Color32, filled: bool) {
-    let txt_color = if filled { INK } else { color };
+    let txt_color = if filled { col_on_accent() } else { color };
     let galley = ui
         .painter()
         .layout_no_wrap(text.to_uppercase(), mono_id(8.4), txt_color);
@@ -124,8 +124,18 @@ pub fn chip(ui: &mut Ui, text: &str, color: Color32, filled: bool) {
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let p = ui.painter_at(rect);
     if filled {
-        p.rect_filled(rect, CornerRadius::same(3), color);
-        p.galley(rect.center() - galley.size() / 2.0, galley, INK);
+        let t = anim_bool(
+            ui.ctx(),
+            ui.id().with(("chip", text, color.to_array())),
+            true,
+            0.18,
+        );
+        p.rect_filled(
+            rect,
+            CornerRadius::same(4),
+            lerp_color(tint(color, 120), color, t),
+        );
+        p.galley(rect.center() - galley.size() / 2.0, galley, txt_color);
     } else {
         p.rect_filled(rect, CornerRadius::same(3), tint(color, 16));
         p.rect_stroke(
@@ -139,36 +149,30 @@ pub fn chip(ui: &mut Ui, text: &str, color: Color32, filled: bool) {
 }
 
 /// Filter input with a leading tag. Returns the TextEdit response.
-pub fn filter_input(
-    ui: &mut Ui,
-    tag: &str,
-    hint: &str,
-    text: &mut String,
-    width: f32,
-) -> Response {
+pub fn filter_input(ui: &mut Ui, tag: &str, hint: &str, text: &mut String, width: f32) -> Response {
     let resp = ui
         .allocate_ui_with_layout(
             Vec2::new(width, 28.0),
             Layout::left_to_right(Align::Center),
             |ui| {
                 Frame::new()
-                    .fill(INK)
-                    .stroke(Stroke::new(1.0, RULE))
+                    .fill(col_ink())
+                    .stroke(Stroke::new(1.0, col_rule()))
                     .corner_radius(CornerRadius::same(4))
                     .inner_margin(Margin::symmetric(9, 5))
                     .show(ui, |ui| {
                         ui.set_width(width - 20.0);
-                        ui.label(mono(tag.to_uppercase(), 7.8, FAINT));
+                        ui.label(mono(tag.to_uppercase(), 7.8, col_faint()));
                         ui.add_space(3.0);
                         ui.add(
                             TextEdit::singleline(text)
                                 .hint_text(
                                     egui::RichText::new(hint)
                                         .font(mono_id(10.0))
-                                        .color(FAINT),
+                                        .color(col_faint()),
                                 )
                                 .font(mono_id(10.2))
-                                .text_color(TEXT)
+                                .text_color(col_text())
                                 .frame(Frame::NONE)
                                 .desired_width(width - 72.0),
                         )
@@ -182,32 +186,37 @@ pub fn filter_input(
 
 /// Flat ghost button.
 pub fn ghost_button(ui: &mut Ui, label: &str, active: bool) -> Response {
-    let galley = ui.painter().layout_no_wrap(
-        label.to_string(),
-        mono_id(9.2),
-        if active { INK } else { DIM },
-    );
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), mono_id(9.2), col_dim());
     let size = Vec2::new(galley.size().x + 20.0, 28.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let p = ui.painter_at(rect);
-    if active {
-        p.rect_filled(rect, CornerRadius::same(4), LIME);
-        p.galley(rect.center() - galley.size() / 2.0, galley, INK);
-    } else {
-        let bg = if resp.hovered() { CARD_HI } else { CARD };
-        p.rect_filled(rect, CornerRadius::same(4), bg);
-        p.rect_stroke(
-            rect,
-            CornerRadius::same(4),
-            Stroke::new(1.0, if resp.hovered() { LIME_DIM } else { RULE }),
-            egui::StrokeKind::Inside,
-        );
-        p.galley(
-            rect.center() - galley.size() / 2.0,
-            galley,
-            if resp.hovered() { TEXT } else { DIM },
-        );
-    }
+    let hover_t = anim_bool(ui.ctx(), resp.id.with("hover"), resp.hovered(), 0.13);
+    let active_t = anim_bool(ui.ctx(), resp.id.with("active"), active, 0.18);
+    let base = lerp_color(col_card(), col_card_hi(), hover_t);
+    p.rect_filled(
+        rect,
+        CornerRadius::same(5),
+        lerp_color(base, col_accent(), active_t),
+    );
+    let stroke = lerp_color(
+        lerp_color(col_rule(), col_accent_dim(), hover_t),
+        col_accent(),
+        active_t,
+    );
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(5),
+        Stroke::new(1.0, stroke),
+        egui::StrokeKind::Inside,
+    );
+    let txt = lerp_color(
+        lerp_color(col_dim(), col_text(), hover_t),
+        col_on_accent(),
+        active_t,
+    );
+    p.galley(rect.center() - galley.size() / 2.0, galley, txt);
     resp
 }
 
@@ -229,13 +238,16 @@ pub fn segmented(ui: &mut Ui, options: &[&str], current: usize) -> Option<usize>
 pub fn hairline(ui: &mut Ui) {
     let w = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 1.0), Sense::hover());
-    ui.painter_at(rect)
-        .hline(rect.x_range(), rect.center().y, Stroke::new(1.0, RULE_SOFT));
+    ui.painter_at(rect).hline(
+        rect.x_range(),
+        rect.center().y,
+        Stroke::new(1.0, col_rule_soft()),
+    );
 }
 
 pub fn divider_label(ui: &mut Ui, text: &str) {
     ui.add_space(2.0);
-    ui.label(mono(text.to_uppercase(), 7.8, FAINT));
+    ui.label(mono(text.to_uppercase(), 7.8, col_faint()));
 }
 
 pub fn kv_row(ui: &mut Ui, key: &str, value: &str) {
@@ -247,14 +259,14 @@ pub fn kv_row(ui: &mut Ui, key: &str, value: &str) {
         egui::Align2::LEFT_CENTER,
         key.to_uppercase(),
         mono_id(8.0),
-        FAINT,
+        col_faint(),
     );
     p.text(
         Pos2::new(rect.right(), rect.center().y),
         egui::Align2::RIGHT_CENTER,
         value,
         mono_id(9.6),
-        TEXT,
+        col_text(),
     );
 }
 

@@ -205,7 +205,9 @@ pub fn parse_iso(value: Option<&str>) -> Option<DateTime<Local>> {
 }
 
 pub fn ts_millis(value: Option<&str>) -> i64 {
-    parse_iso(value).map(|dt| dt.timestamp_millis()).unwrap_or(0)
+    parse_iso(value)
+        .map(|dt| dt.timestamp_millis())
+        .unwrap_or(0)
 }
 
 /// `MMM d, yyyy HH:mm` in local time, the same compact shape as the dashboard.
@@ -270,6 +272,15 @@ pub fn meta_str<'a>(memory: &'a Memory, key: &str) -> Option<&'a str> {
     memory.metadata.get(key).and_then(Value::as_str)
 }
 
+/// Display kind for a memory, matching the gateway and Monitor conventions.
+pub fn memory_kind(memory: &Memory) -> &str {
+    meta_str(memory, "kind")
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| meta_str(memory, "type"))
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("record")
+}
+
 pub fn metadata_pretty(memory: &Memory) -> String {
     serde_json::to_string_pretty(&memory.metadata).unwrap_or_else(|_| "{}".to_string())
 }
@@ -325,6 +336,7 @@ pub fn filter_memories<'a>(
     user: &str,
     agent: &str,
     app: &str,
+    kind: &str,
 ) -> Vec<&'a Memory> {
     let needle = search.trim().to_lowercase();
     memories
@@ -337,6 +349,9 @@ pub fn filter_memories<'a>(
                 return false;
             }
             if !app.is_empty() && m.app_id.as_deref() != Some(app) {
+                return false;
+            }
+            if !kind.is_empty() && memory_kind(m) != kind {
                 return false;
             }
             if needle.is_empty() {
@@ -453,7 +468,11 @@ pub enum EntSort {
 }
 
 impl EntSort {
-    pub const ALL: [EntSort; 3] = [EntSort::Name, EntSort::MostMemories, EntSort::RecentlyUpdated];
+    pub const ALL: [EntSort; 3] = [
+        EntSort::Name,
+        EntSort::MostMemories,
+        EntSort::RecentlyUpdated,
+    ];
     pub fn label(self) -> &'static str {
         match self {
             EntSort::Name => "Name A-Z",
@@ -509,6 +528,7 @@ pub fn facet_options(facets: &[Facet], memories: &[Memory], field: &str) -> Vec<
             "user" => m.user_id.as_deref(),
             "agent" => m.agent_id.as_deref(),
             "app" => m.app_id.as_deref(),
+            "kind" => Some(memory_kind(m)),
             _ => None,
         };
         if let Some(v) = value {
@@ -553,15 +573,28 @@ mod tests {
     fn filters_and_sorts_memories() {
         let items = vec![
             mem("a", "short note", "2026-12-19T10:00:00Z", "u1"),
-            mem("b", "a much longer memory text", "2026-12-19T11:00:00Z", "u2"),
+            mem(
+                "b",
+                "a much longer memory text",
+                "2026-12-19T11:00:00Z",
+                "u2",
+            ),
         ];
-        let mut found = filter_memories(&items, "longer", "", "", "");
+        let mut found = filter_memories(&items, "longer", "", "", "", "");
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].id, "b");
-        assert_eq!(filter_memories(&items, "", "u1", "", "").len(), 1);
-        assert_eq!(filter_memories(&items, "", "u1", "opencode", "demo").len(), 1);
+        assert_eq!(filter_memories(&items, "", "u1", "", "", "").len(), 1);
+        assert_eq!(
+            filter_memories(&items, "", "u1", "opencode", "demo", "").len(),
+            1
+        );
+        assert_eq!(
+            filter_memories(&items, "", "", "", "", "auto_capture").len(),
+            2
+        );
+        assert_eq!(filter_memories(&items, "", "", "", "", "decision").len(), 0);
         sort_memories(&mut found, MemSort::Longest);
-        found = filter_memories(&items, "", "", "", "");
+        found = filter_memories(&items, "", "", "", "", "");
         sort_memories(&mut found, MemSort::Newest);
         assert_eq!(found[0].id, "b");
         sort_memories(&mut found, MemSort::Shortest);
@@ -626,5 +659,19 @@ mod tests {
         assert_eq!(found[0].id, "rafly");
         sort_entities(&mut found, EntSort::RecentlyUpdated);
         assert_eq!(found[0].id, "rafly");
+    }
+
+    #[test]
+    fn resolves_memory_kind_with_fallback() {
+        let mut m = mem("a", "note", "2026-12-19T10:00:00Z", "u1");
+        assert_eq!(memory_kind(&m), "auto_capture");
+        m.metadata = json!({"kind": "project_learning", "type": "auto_capture"});
+        assert_eq!(memory_kind(&m), "project_learning");
+        m.metadata = json!({"kind": "", "type": "verification"});
+        assert_eq!(memory_kind(&m), "verification");
+        m.metadata = json!({});
+        assert_eq!(memory_kind(&m), "record");
+        let options = facet_options(&[], &[m], "kind");
+        assert_eq!(options, vec!["record".to_string()]);
     }
 }

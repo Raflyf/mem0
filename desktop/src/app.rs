@@ -2,7 +2,9 @@ use crate::api;
 use crate::config::Config;
 use crate::model::*;
 use crate::theme::*;
+use crate::update;
 use crate::views;
+use crate::{ambient, theme};
 use chrono::Local;
 use eframe::egui::{
     self, Align, Align2, Color32, CornerRadius, Frame, Layout, Margin, Panel, Pos2, Rect, Sense,
@@ -90,15 +92,31 @@ pub struct Toast {
 impl ToastKind {
     pub fn accent(self) -> Color32 {
         match self {
-            ToastKind::Success => MINT,
-            ToastKind::Info => CYAN,
-            ToastKind::Warning => GOLD,
-            ToastKind::Error => RED,
+            ToastKind::Success => col_mint(),
+            ToastKind::Info => col_cyan(),
+            ToastKind::Warning => col_gold(),
+            ToastKind::Error => col_red(),
         }
     }
 }
 
+#[derive(Clone, Debug)]
+pub enum UpdateStatus {
+    Idle,
+    Checking,
+    UpToDate { latest: String },
+    Available(update::ReleaseInfo),
+    Failed(String),
+}
+
+pub struct ThemeAnim {
+    pub from: Palette,
+    pub to: Palette,
+    pub start: Instant,
+}
+
 pub struct App {
+    pub ctx: egui::Context,
     pub cfg: Config,
     pub draft: Config,
     pub draft_refresh: String,
@@ -132,6 +150,14 @@ pub struct App {
     pub ent_sort: EntSort,
     pub ent_page: usize,
 
+    // Memories kind filter
+    pub mem_kind: String,
+
+    // Appearance
+    pub theme: ThemeId,
+    pub theme_anim: Option<ThemeAnim>,
+    pub accent_input: String,
+
     // Detail drawer
     pub selected_memory: Option<String>,
     pub selected_request: Option<String>,
@@ -139,16 +165,27 @@ pub struct App {
     pub show_secret: bool,
     pub focus_search: bool,
     pub focus_gateway: bool,
-    pub boot_anim: f32,
+
+    // Update check
+    pub update_status: UpdateStatus,
+    pub update_popup: bool,
+    pub update_interactive: bool,
+    pub update_rx: Option<mpsc::Receiver<Result<update::UpdateCheck, String>>>,
+    pub update_last_checked: Option<Instant>,
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         install(&cc.egui_ctx);
         let cfg = Config::load();
+        let active_theme = cfg.theme_id();
+        theme::apply_theme(&cc.egui_ctx, active_theme, &cfg.accent_hex);
         let draft_refresh = cfg.refresh_secs.to_string();
         let first_run = cfg.gateway_url.trim().is_empty();
+        let accent_input = cfg.accent_hex.clone();
+        let ctx = cc.egui_ctx.clone();
         let mut app = Self {
+            ctx: ctx.clone(),
             draft: cfg.clone(),
             draft_refresh,
             cfg,
@@ -170,6 +207,10 @@ impl App {
             mem_app: String::new(),
             mem_sort: MemSort::Newest,
             mem_page: 0,
+            mem_kind: String::new(),
+            theme: active_theme,
+            theme_anim: None,
+            accent_input,
             req_search: String::new(),
             req_method: String::new(),
             req_status: String::new(),
@@ -185,9 +226,14 @@ impl App {
             show_secret: false,
             focus_search: false,
             focus_gateway: first_run,
-            boot_anim: 0.0,
+            update_status: UpdateStatus::Idle,
+            update_popup: false,
+            update_interactive: false,
+            update_rx: None,
+            update_last_checked: None,
         };
         app.refresh();
+        app.check_updates(false);
         app
     }
 
@@ -197,12 +243,129 @@ impl App {
         }
         self.loading = true;
         let cfg = self.cfg.clone();
+        let ctx = self.ctx.clone();
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         std::thread::spawn(move || {
             let snap = api::fetch_snapshot(&cfg);
             let _ = tx.send(snap);
+            ctx.request_repaint();
         });
+    }
+
+    /// Checks GitHub Releases off the UI thread. Startup checks are silent on
+    /// failure; manual checks from Settings report errors and up-to-date state.
+    pub fn check_updates(&mut self, interactive: bool) {
+        if self.update_rx.is_some() {
+            return;
+        }
+        self.update_interactive = interactive;
+        self.update_status = UpdateStatus::Checking;
+        let ctx = self.ctx.clone();
+        let (tx, rx) = mpsc::channel();
+        self.update_rx = Some(rx);
+        std::thread::spawn(move || {
+            let result = update::check_for_update();
+            let _ = tx.send(result);
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.ctx.input(|i| i.viewport().visible().unwrap_or(true))
+    }
+
+    pub fn update_available(&self) -> Option<&update::ReleaseInfo> {
+        match &self.update_status {
+            UpdateStatus::Available(info) => Some(info),
+            _ => None,
+        }
+    }
+
+    /// Switches the live palette with a short eased colour transition.
+    pub fn set_theme(&mut self, id: ThemeId) {
+        if self.theme == id {
+            return;
+        }
+        let accent = self.cfg.accent_hex.clone();
+        let target = id.palette(&accent);
+        let from = pal();
+        self.theme = id;
+        self.theme_anim = Some(ThemeAnim {
+            from,
+            to: target,
+            start: Instant::now(),
+        });
+        self.cfg.theme = id.key().to_string();
+        let _ = self.cfg.save();
+        theme::sync_window_chrome(id, &accent);
+        self.ctx.request_repaint();
+    }
+
+    pub fn set_accent(&mut self, hex: &str) {
+        let Some(color) = theme::parse_hex(hex) else {
+            return;
+        };
+        let normalized = theme::hex_of(color);
+        if self.cfg.accent_hex.eq_ignore_ascii_case(&normalized) {
+            return;
+        }
+        self.cfg.accent_hex = normalized.clone();
+        let _ = self.cfg.save();
+        if self.theme == ThemeId::Acrylic {
+            let from = pal();
+            let to = ThemeId::Acrylic.palette(&normalized);
+            self.theme_anim = Some(ThemeAnim {
+                from,
+                to,
+                start: Instant::now(),
+            });
+            theme::sync_window_chrome(self.theme, &normalized);
+            self.ctx.request_repaint();
+        }
+    }
+
+    pub fn set_ambient_motion(&mut self, on: bool) {
+        if self.cfg.ambient_motion != on {
+            self.cfg.ambient_motion = on;
+            let _ = self.cfg.save();
+            self.ctx.request_repaint();
+        }
+    }
+
+    pub fn open_update_popup(&mut self) {
+        if self.update_available().is_some() {
+            self.update_popup = true;
+            self.ctx.request_repaint();
+        }
+    }
+
+    pub fn dismiss_update(&mut self) {
+        self.update_popup = false;
+        if let UpdateStatus::Available(info) = &self.update_status {
+            if !info.version.is_empty() && self.cfg.dismissed_update != info.version {
+                self.cfg.dismissed_update = info.version.clone();
+                let _ = self.cfg.save();
+            }
+        }
+    }
+
+    fn tick_theme(&mut self) {
+        if let Some(anim) = self.theme_anim.take() {
+            let t = anim.start.elapsed().as_secs_f32() / 0.42;
+            if t >= 1.0 {
+                set_palette(anim.to);
+                apply_visuals(&self.ctx);
+            } else {
+                let e = ease_out_cubic(t);
+                set_palette(anim.from.lerp(&anim.to, e));
+                apply_visuals(&self.ctx);
+                self.theme_anim = Some(anim);
+                self.ctx.request_repaint();
+            }
+        }
+        let accent = self.cfg.accent_hex.clone();
+        theme::sync_window_chrome(self.theme, &accent);
     }
 
     fn set_toast(
@@ -357,10 +520,10 @@ impl App {
     pub fn connect_status(&self) -> (Conn, &'static str, Color32) {
         let conn = self.snap.conn.unwrap_or(Conn::Unknown);
         match conn {
-            Conn::Online => (conn, "ONLINE", LIME),
-            Conn::AuthError => (conn, "AUTH ERROR", GOLD),
-            Conn::Offline => (conn, "OFFLINE", RED),
-            Conn::Unknown => (conn, "SYNCING", DIM),
+            Conn::Online => (conn, "ONLINE", col_accent()),
+            Conn::AuthError => (conn, "AUTH ERROR", col_gold()),
+            Conn::Offline => (conn, "OFFLINE", col_red()),
+            Conn::Unknown => (conn, "SYNCING", col_dim()),
         }
     }
 
@@ -377,8 +540,7 @@ impl App {
         self.last_error_key = Some(key);
         let first = errs.first().cloned().unwrap_or_default();
         let lower = first.to_lowercase();
-        if lower.contains("gateway url is not configured")
-            || self.cfg.trimmed_gateway().is_empty()
+        if lower.contains("gateway url is not configured") || self.cfg.trimmed_gateway().is_empty()
         {
             self.toast_warning(
                 "Connect your gateway",
@@ -392,15 +554,29 @@ impl App {
                 Some(ToastAction::OpenSettings),
             );
         } else if self.snap.conn == Some(Conn::Offline) {
-            self.toast_error("Gateway unreachable", first);
+            self.set_toast(
+                ToastKind::Error,
+                "Gateway unreachable",
+                first,
+                Some(ToastAction::Retry),
+                8,
+            );
         } else if errs.len() > 1 {
-            self.toast_warning(
+            self.set_toast(
+                ToastKind::Warning,
                 format!("{} sync issues", errs.len()),
-                format!("{first}  (+{} more — see Overview)", errs.len() - 1),
-                None,
+                format!("{first}  (+{} more - see Overview)", errs.len() - 1),
+                Some(ToastAction::Retry),
+                7,
             );
         } else {
-            self.toast_warning("Sync issue", first, None);
+            self.set_toast(
+                ToastKind::Warning,
+                "Sync issue",
+                first,
+                Some(ToastAction::Retry),
+                7,
+            );
         }
     }
 
@@ -415,7 +591,6 @@ impl App {
                 self.loading = false;
                 self.rx = None;
                 self.last_fetch = Some(Instant::now());
-                self.boot_anim = 0.0;
                 self.handle_fetch_errors();
             }
             Err(mpsc::TryRecvError::Empty) => {}
@@ -431,7 +606,67 @@ impl App {
         }
     }
 
+    fn poll_update(&mut self) {
+        let result = match self.update_rx.as_ref() {
+            Some(rx) => rx.try_recv(),
+            None => return,
+        };
+        match result {
+            Ok(Ok(check)) => {
+                self.update_rx = None;
+                self.update_last_checked = Some(Instant::now());
+                let interactive = self.update_interactive;
+                if check.available {
+                    let version = check.release.version.clone();
+                    let already_dismissed =
+                        !interactive && self.cfg.dismissed_update.eq_ignore_ascii_case(&version);
+                    self.update_status = UpdateStatus::Available(check.release);
+                    if !already_dismissed {
+                        self.update_popup = true;
+                    }
+                } else {
+                    self.update_status = UpdateStatus::UpToDate {
+                        latest: check.latest.clone(),
+                    };
+                    if interactive {
+                        self.toast_success(
+                            "You're up to date",
+                            format!(
+                                "Mem0 Monitor v{} is the latest release.",
+                                update::current_version()
+                            ),
+                        );
+                    }
+                }
+            }
+            Ok(Err(err)) => {
+                self.update_rx = None;
+                self.update_status = UpdateStatus::Failed(err.clone());
+                if self.update_interactive {
+                    self.toast_error("Update check failed", err);
+                }
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.update_rx = None;
+                let msg = "Update worker stopped unexpectedly.".to_string();
+                self.update_status = UpdateStatus::Failed(msg.clone());
+                if self.update_interactive {
+                    self.toast_error("Update check failed", msg);
+                }
+            }
+        }
+    }
+
     fn keys(&mut self, ctx: &egui::Context) {
+        if self.update_popup {
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::F)) {
+            self.goto(Tab::Memories);
+            self.focus_search = true;
+            return;
+        }
         if ctx.egui_wants_keyboard_input() {
             return;
         }
@@ -450,7 +685,7 @@ impl App {
             self.goto(Tab::Entities);
         } else if pressed(egui::Key::Num5) {
             self.goto(Tab::Settings);
-        } else if pressed(egui::Key::R) {
+        } else if pressed(egui::Key::R) || pressed(egui::Key::F5) {
             self.refresh();
         } else if pressed(egui::Key::Slash) {
             self.goto(Tab::Memories);
@@ -463,7 +698,9 @@ impl App {
     }
 
     fn auto_refresh_tick(&mut self) {
-        if !self.cfg.auto_refresh || self.loading {
+        // Pause polling while the window is minimized/hidden to keep CPU and
+        // network quiet; the first visible frame refreshes if the interval elapsed.
+        if !self.cfg.auto_refresh || self.loading || !self.is_visible() {
             return;
         }
         let interval = Duration::from_secs(self.cfg.refresh_secs.max(5));
@@ -480,30 +717,34 @@ impl App {
             .exact_size(RAIL_W)
             .resizable(false)
             .show_separator_line(false)
-            .frame(Frame::new().fill(INK).inner_margin(Margin::same(0)))
+            .frame(Frame::new().fill(col_ink()).inner_margin(Margin::same(0)))
             .show(root, |ui| {
                 let full = ui.available_rect_before_wrap();
                 let p = ui.painter();
                 // brand block
-                brand_glyph(p, Pos2::new(full.center().x, full.top() + 30.0), LIME);
+                brand_glyph(
+                    p,
+                    Pos2::new(full.center().x, full.top() + 30.0),
+                    col_accent(),
+                );
                 p.text(
                     Pos2::new(full.center().x, full.top() + 56.0),
                     Align2::CENTER_CENTER,
                     "MEM0",
                     mono_id(9.2),
-                    TEXT,
+                    col_text(),
                 );
                 p.text(
                     Pos2::new(full.center().x, full.top() + 67.0),
                     Align2::CENTER_CENTER,
                     "MONITOR",
                     mono_id(6.8),
-                    FAINT,
+                    col_faint(),
                 );
                 p.vline(
                     full.left() + RAIL_W - 0.5,
                     full.y_range(),
-                    Stroke::new(1.0, RULE_SOFT),
+                    Stroke::new(1.0, col_rule_soft()),
                 );
 
                 let mut y = full.top() + 92.0;
@@ -512,48 +753,64 @@ impl App {
                         Pos2::new(full.left() + 10.0, y),
                         Vec2::new(RAIL_W - 20.0, 54.0),
                     );
-                    let resp = ui.interact(
-                        rect,
-                        ui.id().with(("nav", tab.index())),
-                        Sense::click(),
-                    );
+                    let resp =
+                        ui.interact(rect, ui.id().with(("nav", tab.index())), Sense::click());
                     let active = self.tab == tab;
                     let hovered = resp.hovered();
-                    let color = if active {
-                        LIME
-                    } else if hovered {
-                        TEXT
-                    } else {
-                        DIM
-                    };
+                    let active_t = anim_bool(ui.ctx(), resp.id.with("on"), active, 0.20);
+                    let hover_t = anim_bool(ui.ctx(), resp.id.with("hover"), hovered, 0.14);
+                    let color = lerp_color(
+                        lerp_color(col_dim(), col_text(), hover_t),
+                        col_accent(),
+                        active_t,
+                    );
                     let p = ui.painter_at(rect);
-                    if active {
-                        p.rect_filled(rect, CornerRadius::same(6), CARD);
+                    let bg_t = (active_t + hover_t * 0.5 * (1.0 - active_t)).clamp(0.0, 1.0);
+                    if bg_t > 0.01 {
+                        p.rect_filled(
+                            rect,
+                            CornerRadius::same(7),
+                            tint(
+                                lerp_color(col_surface(), col_card_hi(), active_t),
+                                (255.0 * bg_t) as u8,
+                            ),
+                        );
+                    }
+                    if active_t > 0.01 {
                         p.rect_stroke(
                             rect,
-                            CornerRadius::same(6),
-                            Stroke::new(1.0, RULE),
+                            CornerRadius::same(7),
+                            Stroke::new(1.0, tint(col_rule(), (255.0 * active_t) as u8)),
                             egui::StrokeKind::Inside,
                         );
+                        let bar_h = 26.0 * ease_out_cubic(active_t);
                         p.rect_filled(
                             Rect::from_min_size(
-                                Pos2::new(rect.left() - 10.0, rect.top() + 14.0),
-                                Vec2::new(3.0, 26.0),
+                                Pos2::new(rect.left() - 10.0, rect.center().y - bar_h / 2.0),
+                                Vec2::new(3.0, bar_h),
                             ),
-                            CornerRadius::same(1),
-                            LIME,
+                            CornerRadius::same(2),
+                            tint(col_accent(), (255.0 * active_t) as u8),
                         );
-                    } else if hovered {
-                        p.rect_filled(rect, CornerRadius::same(6), SURFACE);
                     }
-                    nav_icon(&p, Pos2::new(rect.center().x, rect.top() + 21.0), tab.index() as u8, color);
+                    nav_icon(
+                        &p,
+                        Pos2::new(rect.center().x, rect.top() + 21.0),
+                        tab.index() as u8,
+                        color,
+                    );
                     p.text(
                         Pos2::new(rect.center().x, rect.top() + 41.0),
                         Align2::CENTER_CENTER,
                         tab.title().to_uppercase(),
                         mono_id(7.2),
-                        if active { LIME } else { FAINT },
+                        lerp_color(col_faint(), col_accent(), active_t),
                     );
+                    if tab == Tab::Settings && self.update_available().is_some() {
+                        let dot = Pos2::new(rect.right() - 8.0, rect.top() + 8.0);
+                        p.circle_filled(dot, 3.0, col_accent());
+                        p.circle_stroke(dot, 5.2, Stroke::new(1.0, tint(col_accent(), 120)));
+                    }
                     if resp.clicked() {
                         self.goto(tab);
                     }
@@ -588,7 +845,7 @@ impl App {
             .show_separator_line(false)
             .frame(
                 Frame::new()
-                    .fill(SURFACE)
+                    .fill(col_surface())
                     .inner_margin(Margin::symmetric(18, 0)),
             )
             .show(root, |ui| {
@@ -597,7 +854,7 @@ impl App {
                 ui.painter().hline(
                     rect.x_range(),
                     rect.bottom() - 0.5,
-                    Stroke::new(1.0, RULE),
+                    Stroke::new(1.0, col_rule()),
                 );
                 let now = Local::now();
                 let (conn, label, col) = self.connect_status();
@@ -611,12 +868,12 @@ impl App {
                     Pos2::new(rect.left() + 4.0, rect.top() + 23.0),
                     Align2::LEFT_CENTER,
                     title,
-                    disp(21.0, TEXT),
-                    TEXT,
+                    disp(21.0, col_text()),
+                    col_text(),
                 );
                 let title_w = ui
                     .painter()
-                    .layout_no_wrap(title.to_string(), disp(21.0, TEXT), TEXT)
+                    .layout_no_wrap(title.to_string(), disp(21.0, col_text()), col_text())
                     .size()
                     .x;
                 ui.painter().text(
@@ -624,7 +881,7 @@ impl App {
                     Align2::LEFT_CENTER,
                     kicker,
                     mono_id(8.0),
-                    FAINT,
+                    col_faint(),
                 );
 
                 // Right cluster built right-to-left using a fixed-width strip.
@@ -640,21 +897,25 @@ impl App {
                     Pos2::new(right - 34.0, rect.center().y - 17.0),
                     Vec2::splat(34.0),
                 );
-                let ring_resp = ui.interact(
-                    ring_rect,
-                    ui.id().with("refresh_ring"),
-                    Sense::click(),
-                );
+                let ring_resp =
+                    ui.interact(ring_rect, ui.id().with("refresh_ring"), Sense::click());
                 let p = ui.painter_at(ring_rect);
                 let c = ring_rect.center();
                 if ring_resp.hovered() {
-                    p.circle_filled(c, 16.0, CARD_HI);
+                    p.circle_filled(c, 16.0, col_card_hi());
                 }
-                p.circle_stroke(c, 13.0, Stroke::new(1.2, RULE));
+                p.circle_stroke(c, 13.0, Stroke::new(1.2, col_rule()));
                 if self.loading {
                     let a = now_f * 5.5;
-                    draw_arc(&p, c, 13.0, a, a + 2.1, Stroke::new(1.8, LIME));
-                    draw_arc(&p, c, 13.0, a + 2.8, a + 3.4, Stroke::new(1.8, tint(LIME, 90)));
+                    draw_arc(&p, c, 13.0, a, a + 2.1, Stroke::new(1.8, col_accent()));
+                    draw_arc(
+                        &p,
+                        c,
+                        13.0,
+                        a + 2.8,
+                        a + 3.4,
+                        Stroke::new(1.8, tint(col_accent(), 90)),
+                    );
                 } else {
                     let frac = 1.0 - progress;
                     if frac > 0.01 {
@@ -664,10 +925,14 @@ impl App {
                             13.0,
                             -std::f32::consts::FRAC_PI_2,
                             -std::f32::consts::FRAC_PI_2 + frac * std::f32::consts::TAU,
-                            Stroke::new(1.8, LIME),
+                            Stroke::new(1.8, col_accent()),
                         );
                     }
-                    let ic = if ring_resp.hovered() { LIME } else { TEXT };
+                    let ic = if ring_resp.hovered() {
+                        col_accent()
+                    } else {
+                        col_text()
+                    };
                     draw_arc(&p, c, 5.2, 0.7, 5.1, Stroke::new(1.4, ic));
                     let tip = c + Vec2::new(5.1f32.cos(), 5.1f32.sin()) * 5.2;
                     p.circle_filled(tip, 1.5, ic);
@@ -676,7 +941,7 @@ impl App {
                     self.refresh();
                 }
                 ring_resp.on_hover_text(format!(
-                    "Refresh now (R)  Â·  auto every {}s",
+                    "Refresh now (R)  ·  auto every {}s",
                     self.cfg.refresh_secs
                 ));
                 right = ring_rect.left() - 10.0;
@@ -693,14 +958,14 @@ impl App {
                     Align2::RIGHT_CENTER,
                     now.format("%H:%M:%S").to_string(),
                     mono_id(16.0),
-                    TEXT,
+                    col_text(),
                 );
                 p.text(
                     Pos2::new(clock_rect.right(), clock_rect.top() + 25.0),
                     Align2::RIGHT_CENTER,
                     now.format("%a, %d %b %Y").to_string().to_uppercase(),
                     mono_id(7.4),
-                    FAINT,
+                    col_faint(),
                 );
                 right = clock_rect.left() - 14.0;
 
@@ -743,7 +1008,7 @@ impl App {
                     Align2::LEFT_CENTER,
                     sub,
                     mono_id(7.0),
-                    FAINT,
+                    col_faint(),
                 );
                 right = status_rect.left() - 14.0;
 
@@ -752,53 +1017,51 @@ impl App {
                     Pos2::new(right - 112.0, rect.center().y - 14.0),
                     Vec2::new(112.0, 28.0),
                 );
-                let auto_resp = ui.interact(
-                    auto_rect,
-                    ui.id().with("auto_refresh"),
-                    Sense::click(),
-                );
+                let auto_resp =
+                    ui.interact(auto_rect, ui.id().with("auto_refresh"), Sense::click());
                 let p = ui.painter_at(auto_rect);
                 p.text(
                     Pos2::new(auto_rect.left(), auto_rect.center().y - 5.0),
                     Align2::LEFT_CENTER,
                     "AUTO REFRESH",
                     mono_id(7.4),
-                    FAINT,
+                    col_faint(),
                 );
                 p.text(
                     Pos2::new(auto_rect.left(), auto_rect.center().y + 7.0),
                     Align2::LEFT_CENTER,
                     format!("every {}s", self.cfg.refresh_secs),
                     mono_id(9.2),
-                    if self.cfg.auto_refresh { LIME } else { DIM },
+                    lerp_color(
+                        col_dim(),
+                        col_accent(),
+                        anim_bool(
+                            ui.ctx(),
+                            ui.id().with("auto_switch_label"),
+                            self.cfg.auto_refresh,
+                            0.18,
+                        ),
+                    ),
                 );
                 let track = Rect::from_min_size(
                     Pos2::new(auto_rect.right() - 30.0, auto_rect.center().y - 7.0),
                     Vec2::new(28.0, 14.0),
                 );
                 let on = self.cfg.auto_refresh;
-                if on {
-                    p.rect_filled(track, CornerRadius::same(7), tint(LIME, 56));
-                    p.rect_stroke(
-                        track,
-                        CornerRadius::same(7),
-                        Stroke::new(1.0, LIME_DIM),
-                        egui::StrokeKind::Inside,
-                    );
-                } else {
-                    p.rect_filled(track, CornerRadius::same(7), CARD);
-                    p.rect_stroke(
-                        track,
-                        CornerRadius::same(7),
-                        Stroke::new(1.0, RULE),
-                        egui::StrokeKind::Inside,
-                    );
-                }
-                let knob_x = if on { track.right() - 8.0 } else { track.left() + 8.0 };
+                let on_t = anim_bool(ui.ctx(), ui.id().with("auto_switch"), on, 0.18);
+                let track_fill = lerp_color(col_card(), tint(col_accent(), 60), on_t);
+                p.rect_filled(track, CornerRadius::same(7), track_fill);
+                p.rect_stroke(
+                    track,
+                    CornerRadius::same(7),
+                    Stroke::new(1.0, lerp_color(col_rule(), col_accent_dim(), on_t)),
+                    egui::StrokeKind::Inside,
+                );
+                let knob_x = track.left() + 8.0 + (track.width() - 16.0) * on_t;
                 p.circle_filled(
                     Pos2::new(knob_x, track.center().y),
-                    4.2,
-                    if on { LIME } else { DIM },
+                    4.4,
+                    lerp_color(col_dim(), col_accent(), on_t),
                 );
                 if auto_resp.clicked() {
                     self.cfg.auto_refresh = !self.cfg.auto_refresh;
@@ -836,14 +1099,16 @@ impl App {
             )
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
+                let popup = col_card_hi();
+                let toast_bg = Color32::from_rgba_unmultiplied(
+                    popup.r(),
+                    popup.g(),
+                    popup.b(),
+                    (250.0 * fade) as u8,
+                );
                 Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(
-                        20,
-                        25,
-                        21,
-                        (250.0 * fade) as u8,
-                    ))
-                    .stroke(Stroke::new(1.0, tint(accent, (125.0 * fade) as u8)))
+                    .fill(toast_bg)
+                    .stroke(Stroke::new(1.0, tint(accent, (150.0 * fade) as u8)))
                     .corner_radius(CornerRadius::same(9))
                     .inner_margin(Margin {
                         left: 13,
@@ -864,7 +1129,7 @@ impl App {
                                     egui::RichText::new(title.clone())
                                         .family(egui::FontFamily::Proportional)
                                         .size(13.4)
-                                        .color(tint(TEXT, (255.0 * fade) as u8)),
+                                        .color(tint(col_text(), (255.0 * fade) as u8)),
                                 );
                                 ui.add_space(2.0);
                                 ui.add(
@@ -872,7 +1137,7 @@ impl App {
                                         egui::RichText::new(body.clone())
                                             .family(egui::FontFamily::Proportional)
                                             .size(11.2)
-                                            .color(tint(DIM, (255.0 * fade) as u8)),
+                                            .color(tint(col_dim(), (255.0 * fade) as u8)),
                                     )
                                     .wrap(),
                                 );
@@ -882,14 +1147,18 @@ impl App {
                                     ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
                                 let p = ui.painter_at(r);
                                 if resp.hovered() {
-                                    p.circle_filled(r.center(), 10.0, tint(CARD_HI, (255.0 * fade) as u8));
+                                    p.circle_filled(
+                                        r.center(),
+                                        10.0,
+                                        tint(col_card_hi(), (255.0 * fade) as u8),
+                                    );
                                 }
                                 let c = r.center();
                                 let s = 3.6;
                                 let col = if resp.hovered() {
-                                    tint(TEXT, (255.0 * fade) as u8)
+                                    tint(col_text(), (255.0 * fade) as u8)
                                 } else {
-                                    tint(FAINT, (255.0 * fade) as u8)
+                                    tint(col_faint(), (255.0 * fade) as u8)
                                 };
                                 p.line_segment(
                                     [c + Vec2::new(-s, -s), c + Vec2::new(s, s)],
@@ -936,15 +1205,164 @@ impl App {
             }
         }
     }
+
+    fn update_modal(&mut self, ctx: &egui::Context) {
+        if !self.update_popup {
+            return;
+        }
+        let Some(info) = self.update_available().cloned() else {
+            self.update_popup = false;
+            return;
+        };
+        let current = update::current_version().to_string();
+        let mut action_url: Option<String> = None;
+        let mut dismiss = false;
+        let frame = Frame::new()
+            .fill(col_popup())
+            .stroke(Stroke::new(1.0, col_rule()))
+            .corner_radius(CornerRadius::same(14))
+            .inner_margin(Margin::same(22))
+            .shadow(egui::epaint::Shadow {
+                offset: [0, 10],
+                blur: 34,
+                spread: 0,
+                color: Color32::from_black_alpha(if col_ink().a() < 255 { 110 } else { 85 }),
+            });
+        let modal = egui::Modal::new(egui::Id::new("update_modal"))
+            .backdrop_color(Color32::from_black_alpha(if col_ink().a() < 255 {
+                120
+            } else {
+                130
+            }))
+            .frame(frame)
+            .show(ctx, |ui| {
+                ui.set_width(520.0);
+                ui.horizontal(|ui| {
+                    let (r, _) = ui.allocate_exact_size(Vec2::splat(46.0), Sense::hover());
+                    let p = ui.painter_at(r);
+                    let c = r.center();
+                    p.circle_filled(c, 22.0, tint(col_accent(), 26));
+                    p.circle_stroke(c, 22.0, Stroke::new(1.0, tint(col_accent(), 130)));
+                    p.line_segment(
+                        [c + Vec2::new(0.0, 6.5), c + Vec2::new(0.0, -6.0)],
+                        Stroke::new(1.9, col_accent()),
+                    );
+                    p.line_segment(
+                        [c + Vec2::new(-4.6, -1.4), c + Vec2::new(0.0, -6.0)],
+                        Stroke::new(1.9, col_accent()),
+                    );
+                    p.line_segment(
+                        [c + Vec2::new(4.6, -1.4), c + Vec2::new(0.0, -6.0)],
+                        Stroke::new(1.9, col_accent()),
+                    );
+                    p.line_segment(
+                        [c + Vec2::new(-5.0, 8.0), c + Vec2::new(5.0, 8.0)],
+                        Stroke::new(1.4, tint(col_accent(), 150)),
+                    );
+                    ui.add_space(4.0);
+                    ui.vertical(|ui| {
+                        ui.label(mono("UPDATE AVAILABLE", 8.8, col_accent()));
+                        ui.add_space(1.0);
+                        ui.label(
+                            egui::RichText::new(format!("Mem0 Monitor v{}", info.version))
+                                .font(disp(21.0, col_text()))
+                                .color(col_text()),
+                        );
+                    });
+                });
+                ui.add_space(10.0);
+                let released = info
+                    .published_at
+                    .as_deref()
+                    .and_then(|s| s.get(0..10))
+                    .map(|d| format!("  ·  released {d}"))
+                    .unwrap_or_default();
+                ui.add(
+                    egui::Label::new(body(
+                        format!(
+                            "You are on v{current}{released}. A newer build is ready on GitHub."
+                        ),
+                        12.0,
+                        col_dim(),
+                    ))
+                    .wrap(),
+                );
+                ui.add_space(10.0);
+                hairline_modal(ui);
+                if !info.notes.is_empty() {
+                    ui.add_space(8.0);
+                    ui.label(mono("WHAT'S NEW", 8.2, col_faint()));
+                    ui.add_space(4.0);
+                    Frame::new()
+                        .fill(col_ink())
+                        .stroke(Stroke::new(1.0, col_rule_soft()))
+                        .corner_radius(CornerRadius::same(7))
+                        .inner_margin(Margin::same(11))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            egui::ScrollArea::vertical()
+                                .id_salt("update_notes_scroll")
+                                .max_height(190.0)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new(info.notes.clone())
+                                            .family(egui::FontFamily::Proportional)
+                                            .size(11.6)
+                                            .color(col_dim()),
+                                    );
+                                });
+                        });
+                }
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    let has_msi = info.msi_url.as_deref().is_some();
+                    if has_msi {
+                        if primary_button(ui, "DOWNLOAD MSI").clicked() {
+                            action_url =
+                                info.msi_url.clone().or_else(|| Some(info.html_url.clone()));
+                        }
+                    } else if primary_button(ui, "OPEN RELEASE PAGE").clicked() {
+                        action_url = Some(info.html_url.clone());
+                    }
+                    if info.msi_url.is_some() {
+                        if crate::views::ghost_button(ui, "PORTABLE ZIP", false).clicked() {
+                            action_url =
+                                info.zip_url.clone().or_else(|| Some(info.html_url.clone()));
+                        }
+                        if crate::views::ghost_button(ui, "RELEASE PAGE", false).clicked() {
+                            action_url = Some(info.html_url.clone());
+                        }
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if crate::views::ghost_button(ui, "NOT NOW", false).clicked() {
+                            dismiss = true;
+                        }
+                    });
+                });
+            });
+        if let Some(url) = action_url {
+            if update::is_web_url(&url) {
+                ctx.open_url(egui::OpenUrl::new_tab(url));
+            }
+        }
+        if dismiss || modal.should_close() {
+            self.dismiss_update();
+        }
+    }
 }
 
-fn paint_toast_icon(
-    p: &egui::Painter,
-    rect: Rect,
-    kind: ToastKind,
-    accent: Color32,
-    fade: f32,
-) {
+fn hairline_modal(ui: &mut Ui) {
+    let w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 1.0), Sense::hover());
+    ui.painter_at(rect).hline(
+        rect.x_range(),
+        rect.center().y,
+        Stroke::new(1.0, col_rule_soft()),
+    );
+}
+
+fn paint_toast_icon(p: &egui::Painter, rect: Rect, kind: ToastKind, accent: Color32, fade: f32) {
     let c = rect.center();
     let a = |alpha: f32| tint(accent, (alpha * fade) as u8);
     p.circle_filled(c, 12.0, a(30.0));
@@ -990,12 +1408,21 @@ fn paint_toast_icon(
 }
 
 impl eframe::App for App {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        if self.theme.is_transparent() {
+            [0.0, 0.0, 0.0, 0.0]
+        } else {
+            col_ink().to_normalized_gamma_f32()
+        }
+    }
+
     fn ui(&mut self, root: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = root.ctx().clone();
+        self.tick_theme();
         self.poll_worker();
+        self.poll_update();
         self.keys(&ctx);
         self.auto_refresh_tick();
-        self.boot_anim = (self.boot_anim + 0.04).min(1.0);
 
         self.left_rail(root);
         self.header(root);
@@ -1006,7 +1433,11 @@ impl eframe::App for App {
                     .exact_size(380.0)
                     .resizable(false)
                     .show_separator_line(false)
-                    .frame(Frame::new().fill(SURFACE).inner_margin(Margin::same(0)))
+                    .frame(
+                        Frame::new()
+                            .fill(col_surface())
+                            .inner_margin(Margin::same(0)),
+                    )
                     .show(root, |ui| {
                         views::memory_drawer(self, ui);
                     });
@@ -1019,7 +1450,11 @@ impl eframe::App for App {
                     .exact_size(360.0)
                     .resizable(false)
                     .show_separator_line(false)
-                    .frame(Frame::new().fill(SURFACE).inner_margin(Margin::same(0)))
+                    .frame(
+                        Frame::new()
+                            .fill(col_surface())
+                            .inner_margin(Margin::same(0)),
+                    )
                     .show(root, |ui| {
                         views::requests::request_drawer(self, ui);
                     });
@@ -1032,7 +1467,11 @@ impl eframe::App for App {
                     .exact_size(360.0)
                     .resizable(false)
                     .show_separator_line(false)
-                    .frame(Frame::new().fill(SURFACE).inner_margin(Margin::same(0)))
+                    .frame(
+                        Frame::new()
+                            .fill(col_surface())
+                            .inner_margin(Margin::same(0)),
+                    )
                     .show(root, |ui| {
                         views::entity_drawer(self, ui);
                     });
@@ -1042,7 +1481,7 @@ impl eframe::App for App {
         }
 
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(INK).inner_margin(Margin::same(0)))
+            .frame(Frame::new().fill(col_ink()).inner_margin(Margin::same(0)))
             .show(root, |ui| match self.tab {
                 Tab::Overview => views::overview(self, ui),
                 Tab::Memories => views::memories(self, ui),
@@ -1051,14 +1490,27 @@ impl eframe::App for App {
                 Tab::Settings => views::settings(self, ui),
             });
 
+        let now = ctx.input(|i| i.time) as f32;
+        let visible = self.is_visible();
+        if visible && self.cfg.ambient_motion {
+            ambient::paint(&ctx, self.theme, now);
+        }
+        self.update_modal(&ctx);
         self.toast_overlay(&ctx);
 
-        let now = ctx.input(|i| i.time) as f32;
-        let blink = (now * 1.3).sin() > -0.2;
+        // Repaint budget: animate only when something is actually moving.
         if self.loading {
             ctx.request_repaint_after(Duration::from_millis(33));
+        } else if self.toast.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        } else if self.theme_anim.is_some() {
+            ctx.request_repaint();
+        } else if !visible {
+            ctx.request_repaint_after(Duration::from_millis(1000));
+        } else if self.cfg.ambient_motion && self.theme.ambient() != AmbientKind::None {
+            ctx.request_repaint_after(Duration::from_millis(33));
         } else {
-            ctx.request_repaint_after(Duration::from_millis(if blink { 120 } else { 260 }));
+            ctx.request_repaint_after(Duration::from_millis(320));
         }
     }
 }

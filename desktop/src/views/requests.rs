@@ -27,7 +27,11 @@ pub fn requests(app: &mut App, ui: &mut Ui) {
         let mut lats: Vec<f64> = all.iter().map(|r| r.latency_ms).collect();
         lats.sort_by(|a, b| a.total_cmp(b));
         let p95 = lats
-            .get((((total as f64) * 0.95).ceil() as usize).saturating_sub(1).min(total.saturating_sub(1)))
+            .get(
+                (((total as f64) * 0.95).ceil() as usize)
+                    .saturating_sub(1)
+                    .min(total.saturating_sub(1)),
+            )
             .copied()
             .unwrap_or(0.0);
         let errs = all.iter().filter(|r| r.status_code >= 400).count();
@@ -37,16 +41,28 @@ pub fn requests(app: &mut App, ui: &mut Ui) {
         let w = ((ui.available_width() - gap * 4.0) / 5.0).max(100.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = gap;
-            metric(ui, w, "CALLS LOADED", &total.to_string(), CYAN);
-            metric(ui, w, "AVERAGE", &format!("{avg:.1} ms"), LIME);
-            metric(ui, w, "P95 LATENCY", &format!("{p95:.1} ms"), if p95 > 500.0 { GOLD } else { MINT });
-            metric(ui, w, "SLOWEST", &format!("{slow:.1} ms"), if slow > 900.0 { RED } else { DIM });
+            metric(ui, w, "CALLS LOADED", &total.to_string(), col_cyan());
+            metric(ui, w, "AVERAGE", &format!("{avg:.1} ms"), col_accent());
+            metric(
+                ui,
+                w,
+                "P95 LATENCY",
+                &format!("{p95:.1} ms"),
+                if p95 > 500.0 { col_gold() } else { col_mint() },
+            );
+            metric(
+                ui,
+                w,
+                "SLOWEST",
+                &format!("{slow:.1} ms"),
+                if slow > 900.0 { col_red() } else { col_dim() },
+            );
             metric(
                 ui,
                 w,
                 "NON-2XX",
                 &errs.to_string(),
-                if errs > 0 { GOLD } else { MINT },
+                if errs > 0 { col_gold() } else { col_mint() },
             );
         });
 
@@ -64,7 +80,7 @@ pub fn requests(app: &mut App, ui: &mut Ui) {
                 );
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    ui.label(mono("METHOD", 7.8, FAINT));
+                    ui.label(mono("METHOD", 7.8, col_faint()));
                     for m in ["GET", "POST", "PUT", "DELETE"] {
                         let active = app.req_method == m;
                         if ghost_button(ui, m, active).clicked() {
@@ -78,11 +94,15 @@ pub fn requests(app: &mut App, ui: &mut Ui) {
                 ui.spacing_mut().item_spacing = Vec2::new(10.0, 8.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    ui.label(mono("CLASS", 7.8, FAINT));
+                    ui.label(mono("CLASS", 7.8, col_faint()));
                     for cls in ["2xx", "3xx", "4xx", "5xx"] {
                         let active = app.req_status == cls;
                         if ghost_button(ui, cls, active).clicked() {
-                            app.req_status = if active { String::new() } else { cls.to_string() };
+                            app.req_status = if active {
+                                String::new()
+                            } else {
+                                cls.to_string()
+                            };
                             app.req_page = 0;
                         }
                     }
@@ -90,7 +110,7 @@ pub fn requests(app: &mut App, ui: &mut Ui) {
                 if !narrow {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
-                        ui.label(mono("ORDER", 7.8, FAINT));
+                        ui.label(mono("ORDER", 7.8, col_faint()));
                         for sort in ReqSort::ALL {
                             if ghost_button(ui, sort.label(), app.req_sort == sort).clicked() {
                                 app.req_sort = sort;
@@ -112,7 +132,7 @@ pub fn requests(app: &mut App, ui: &mut Ui) {
             if narrow {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                    ui.label(mono("ORDER", 7.8, FAINT));
+                    ui.label(mono("ORDER", 7.8, col_faint()));
                     for sort in ReqSort::ALL {
                         if ghost_button(ui, sort.label(), app.req_sort == sort).clicked() {
                             app.req_sort = sort;
@@ -164,7 +184,7 @@ pub fn requests(app: &mut App, ui: &mut Ui) {
                         ui.painter().rect_stroke(
                             resp.rect,
                             CornerRadius::same(3),
-                            Stroke::new(1.0, LIME_DIM),
+                            Stroke::new(1.0, col_accent_dim()),
                             egui::StrokeKind::Inside,
                         );
                     }
@@ -176,7 +196,8 @@ pub fn requests(app: &mut App, ui: &mut Ui) {
                     app.selected_request = Some(id);
                 }
                 if let Some(step) = widgets::pager(ui, app.req_page, pages, start, end, count) {
-                    app.req_page = ((app.req_page as i32) + step).clamp(0, pages as i32 - 1) as usize;
+                    app.req_page =
+                        ((app.req_page as i32) + step).clamp(0, pages as i32 - 1) as usize;
                 }
             }
         });
@@ -186,11 +207,11 @@ pub fn requests(app: &mut App, ui: &mut Ui) {
 fn metric(ui: &mut Ui, width: f32, label: &str, value: &str, accent: Color32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 60.0), Sense::hover());
     let p = ui.painter_at(rect);
-    p.rect_filled(rect, CornerRadius::same(6), SURFACE);
+    p.rect_filled(rect, CornerRadius::same(6), col_surface());
     p.rect_stroke(
         rect,
         CornerRadius::same(6),
-        Stroke::new(1.0, RULE_SOFT),
+        Stroke::new(1.0, col_rule_soft()),
         egui::StrokeKind::Inside,
     );
     p.rect_filled(
@@ -203,14 +224,14 @@ fn metric(ui: &mut Ui, width: f32, label: &str, value: &str, accent: Color32) {
         Align2::LEFT_TOP,
         label,
         mono_id(7.8),
-        FAINT,
+        col_faint(),
     );
     p.text(
         Pos2::new(rect.left() + 12.0, rect.top() + 28.0),
         Align2::LEFT_TOP,
         truncate(value, fit_chars(width - 24.0, 14.0)),
         mono_id(15.0),
-        TEXT,
+        col_text(),
     );
 }
 
@@ -226,20 +247,24 @@ pub fn request_drawer(app: &mut App, ui: &mut Ui) {
     let w = ui.available_width();
     let (head, _) = ui.allocate_exact_size(Vec2::new(w, 52.0), Sense::hover());
     let p = ui.painter_at(head);
-    p.hline(head.x_range(), head.bottom() - 0.5, Stroke::new(1.0, RULE));
+    p.hline(
+        head.x_range(),
+        head.bottom() - 0.5,
+        Stroke::new(1.0, col_rule()),
+    );
     p.text(
         Pos2::new(head.left() + 16.0, head.top() + 12.0),
         Align2::LEFT_TOP,
         "REQUEST TRACE",
         mono_id(9.0),
-        LIME,
+        col_accent(),
     );
     p.text(
         Pos2::new(head.left() + 16.0, head.top() + 27.0),
         Align2::LEFT_TOP,
         format!("{}  {}", r.method, truncate(&r.path, 26)),
         mono_id(7.8),
-        FAINT,
+        col_faint(),
     );
     let close_rect = Rect::from_min_size(
         Pos2::new(head.right() - 38.0, head.top() + 11.0),
@@ -248,16 +273,27 @@ pub fn request_drawer(app: &mut App, ui: &mut Ui) {
     let close = ui.interact(close_rect, ui.id().with("drawer_close_req"), Sense::click());
     let cp = ui.painter_at(close_rect);
     if close.hovered() {
-        cp.rect_filled(close_rect, CornerRadius::same(4), CARD_HI);
+        cp.rect_filled(close_rect, CornerRadius::same(4), col_card_hi());
     }
     cp.rect_stroke(
         close_rect,
         CornerRadius::same(4),
-        Stroke::new(1.0, if close.hovered() { RED } else { RULE }),
+        Stroke::new(
+            1.0,
+            if close.hovered() {
+                col_red()
+            } else {
+                col_rule()
+            },
+        ),
         egui::StrokeKind::Inside,
     );
     let cc = close_rect.center();
-    let xcol = if close.hovered() { RED } else { DIM };
+    let xcol = if close.hovered() {
+        col_red()
+    } else {
+        col_dim()
+    };
     cp.line_segment(
         [cc + Vec2::new(-4.0, -4.0), cc + Vec2::new(4.0, 4.0)],
         Stroke::new(1.4, xcol),
@@ -305,7 +341,7 @@ pub fn request_drawer(app: &mut App, ui: &mut Ui) {
                         ui.label(
                             egui::RichText::new(&r.path)
                                 .font(mono_id(11.2))
-                                .color(TEXT),
+                                .color(col_text()),
                         );
                     });
                     ui.add_space(10.0);
@@ -313,15 +349,24 @@ pub fn request_drawer(app: &mut App, ui: &mut Ui) {
                     kv_row(ui, "Local date", &fmt_date_time(r.created_at.as_deref()));
                     kv_row(ui, "Latency", &format!("{:.2} ms", r.latency_ms));
                     kv_row(ui, "Status", &r.status_code.to_string());
-                    kv_row(ui, "Auth type", if r.auth_type.is_empty() { "-" } else { &r.auth_type });
+                    kv_row(
+                        ui,
+                        "Auth type",
+                        if r.auth_type.is_empty() {
+                            "-"
+                        } else {
+                            &r.auth_type
+                        },
+                    );
                     kv_row(ui, "Request id", &truncate(&r.id, 24));
                     ui.add_space(8.0);
                     hairline(ui);
                     ui.add_space(8.0);
-                    ui.label(mono("LATENCY VS LOG", 8.0, LIME_DIM));
+                    ui.label(mono("LATENCY VS LOG", 8.0, col_accent_dim()));
                     ui.add_space(4.0);
                     // percentile bar
-                    let mut lats: Vec<f64> = app.snap.requests.iter().map(|x| x.latency_ms).collect();
+                    let mut lats: Vec<f64> =
+                        app.snap.requests.iter().map(|x| x.latency_ms).collect();
                     lats.sort_by(|a, b| a.total_cmp(b));
                     let pos = lats.iter().position(|v| *v >= r.latency_ms).unwrap_or(0);
                     let pct = if lats.is_empty() {
@@ -336,18 +381,22 @@ pub fn request_drawer(app: &mut App, ui: &mut Ui) {
                         Pos2::new(bar.left(), bar.top() + 8.0),
                         Vec2::new(bar.width(), 6.0),
                     );
-                    p.rect_filled(track, CornerRadius::same(3), RULE_SOFT);
+                    p.rect_filled(track, CornerRadius::same(3), col_rule_soft());
                     let fill = Rect::from_min_size(
                         track.min,
                         Vec2::new((track.width() * (pct / 100.0)).max(3.0), 6.0),
                     );
-                    p.rect_filled(fill, CornerRadius::same(3), widgets::latency_color(r.latency_ms));
+                    p.rect_filled(
+                        fill,
+                        CornerRadius::same(3),
+                        widgets::latency_color(r.latency_ms),
+                    );
                     p.text(
                         Pos2::new(bar.left(), bar.bottom() - 2.0),
                         Align2::LEFT_BOTTOM,
                         format!("SLOWER THAN {:.0}% OF {} CALLS", pct, lats.len()),
                         mono_id(7.4),
-                        FAINT,
+                        col_faint(),
                     );
                     ui.add_space(10.0);
                     ui.horizontal(|ui| {

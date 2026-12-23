@@ -2,9 +2,7 @@ use super::*;
 use crate::model::*;
 use crate::widgets;
 use chrono::{Duration, Local};
-use eframe::egui::{
-    self, Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Ui, Vec2,
-};
+use eframe::egui::{self, Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Ui, Vec2};
 
 pub fn overview(app: &mut App, ui: &mut Ui) {
     page(ui, "overview_scroll", |ui| {
@@ -30,8 +28,8 @@ pub fn overview(app: &mut App, ui: &mut Ui) {
             });
             let mut open_settings = false;
             Frame::new()
-                .fill(tint(GOLD, 16))
-                .stroke(Stroke::new(1.0, tint(GOLD, 95)))
+                .fill(tint(col_gold(), 16))
+                .stroke(Stroke::new(1.0, tint(col_gold(), 95)))
                 .corner_radius(CornerRadius::same(6))
                 .inner_margin(egui::Margin::symmetric(12, 9))
                 .show(ui, |ui| {
@@ -40,18 +38,14 @@ pub fn overview(app: &mut App, ui: &mut Ui) {
                         let (dot, _) =
                             ui.allocate_exact_size(Vec2::new(20.0, 20.0), Sense::hover());
                         let p = ui.painter_at(dot);
-                        p.circle_filled(dot.center(), 8.5, tint(GOLD, 34));
-                        p.circle_stroke(
-                            dot.center(),
-                            8.5,
-                            Stroke::new(1.0, tint(GOLD, 150)),
-                        );
+                        p.circle_filled(dot.center(), 8.5, tint(col_gold(), 34));
+                        p.circle_stroke(dot.center(), 8.5, Stroke::new(1.0, tint(col_gold(), 150)));
                         p.text(
                             dot.center(),
                             Align2::CENTER_CENTER,
                             "!",
                             mono_id(11.0),
-                            GOLD,
+                            col_gold(),
                         );
                         let reserve = if needs_settings { 104.0 } else { 0.0 };
                         let text_w = (ui.available_width() - reserve - 8.0).max(140.0);
@@ -64,22 +58,19 @@ pub fn overview(app: &mut App, ui: &mut Ui) {
                                     format!("SYNC ISSUES  /  {count} ITEMS NEED ATTENTION")
                                 },
                                 7.9,
-                                GOLD,
+                                col_gold(),
                             ));
                             ui.add_space(2.0);
                             ui.add(
-                                egui::Label::new(mono(errors.join("\n"), 9.0, TEXT)).wrap(),
+                                egui::Label::new(mono(errors.join("\n"), 9.0, col_text())).wrap(),
                             );
                         });
                         if needs_settings {
-                            ui.with_layout(
-                                egui::Layout::top_down(egui::Align::Max),
-                                |ui| {
-                                    if ghost_button(ui, "OPEN SETTINGS", false).clicked() {
-                                        open_settings = true;
-                                    }
-                                },
-                            );
+                            ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+                                if ghost_button(ui, "OPEN SETTINGS", false).clicked() {
+                                    open_settings = true;
+                                }
+                            });
                         }
                     });
                 });
@@ -107,7 +98,8 @@ pub fn overview(app: &mut App, ui: &mut Ui) {
             .as_ref()
             .map(|v| uptime_since(v.run_started_at.as_deref()))
             .unwrap_or_else(|| "-".into());
-        let vps_running = vps_state.eq_ignore_ascii_case("running") || vps_state.eq_ignore_ascii_case("started");
+        let vps_running =
+            vps_state.eq_ignore_ascii_case("running") || vps_state.eq_ignore_ascii_case("started");
         let (_, conn_label, _) = app.connect_status();
 
         ui.horizontal(|ui| {
@@ -118,7 +110,7 @@ pub fn overview(app: &mut App, ui: &mut Ui) {
                 "MEMORIES",
                 &fmt_count(app.snap.memories_total),
                 &format!("+{} today  /  +{} in 7d", today_writes, week_writes),
-                LIME,
+                col_accent(),
                 1,
                 &write_spark(&app.snap.memories),
             );
@@ -131,7 +123,7 @@ pub fn overview(app: &mut App, ui: &mut Ui) {
                     "avg {:.0} ms  /  p95 {:.0} ms",
                     req_stats.avg, req_stats.p95
                 ),
-                CYAN,
+                col_cyan(),
                 2,
                 &latency_spark(&app.snap.requests),
             );
@@ -146,7 +138,7 @@ pub fn overview(app: &mut App, ui: &mut Ui) {
                     app.snap.stats.as_ref().map(|s| s.agents.len()).unwrap_or(0),
                     app.snap.stats.as_ref().map(|s| s.apps.len()).unwrap_or(0),
                 ),
-                GOLD,
+                col_gold(),
                 3,
                 &[],
             );
@@ -155,12 +147,8 @@ pub fn overview(app: &mut App, ui: &mut Ui) {
                 w,
                 "VPS RUNTIME",
                 if vps_running { &vps_up } else { &vps_state },
-                &format!(
-                    "{}  /  state {}",
-                    conn_label,
-                    vps_state.to_lowercase()
-                ),
-                if vps_running { MINT } else { CORAL },
+                &format!("{}  /  state {}", conn_label, vps_state.to_lowercase()),
+                if vps_running { col_mint() } else { col_coral() },
                 5,
                 &[],
             );
@@ -241,7 +229,11 @@ fn writes_since(memories: &[Memory], days: i64) -> usize {
     let cutoff = Local::now() - Duration::days(days);
     memories
         .iter()
-        .filter(|m| parse_iso(m.created_at.as_deref()).map(|d| d >= cutoff).unwrap_or(false))
+        .filter(|m| {
+            parse_iso(m.created_at.as_deref())
+                .map(|d| d >= cutoff)
+                .unwrap_or(false)
+        })
         .count()
 }
 
@@ -267,7 +259,12 @@ fn latency_spark(reqs: &[RequestLog]) -> Vec<f32> {
         .map(|r| r.latency_ms)
         .fold(0.0f32, |a, b| a.max(b as f32))
         .max(1.0);
-    let mut out: Vec<f32> = reqs.iter().rev().take(18).map(|r| (r.latency_ms as f32 / max).max(0.08)).collect();
+    let mut out: Vec<f32> = reqs
+        .iter()
+        .rev()
+        .take(18)
+        .map(|r| (r.latency_ms as f32 / max).max(0.08))
+        .collect();
     out.reverse();
     out
 }
@@ -289,12 +286,12 @@ fn stat_tile(
     p.rect_filled(
         rect,
         CornerRadius::same(6),
-        if hovered { CARD } else { SURFACE },
+        if hovered { col_card() } else { col_surface() },
     );
     p.rect_stroke(
         rect,
         CornerRadius::same(6),
-        Stroke::new(1.0, if hovered { RULE } else { RULE_SOFT }),
+        Stroke::new(1.0, if hovered { col_rule() } else { col_rule_soft() }),
         egui::StrokeKind::Inside,
     );
     p.rect_filled(
@@ -323,7 +320,7 @@ fn stat_tile(
         Align2::LEFT_TOP,
         label,
         mono_id(8.2),
-        FAINT,
+        col_faint(),
     );
     let value_fit = truncate(value, fit_chars(rect.width() - 62.0, 22.0).max(4));
     p.text(
@@ -331,7 +328,7 @@ fn stat_tile(
         Align2::LEFT_TOP,
         value_fit,
         mono_id(23.0),
-        TEXT,
+        col_text(),
     );
     let sub_fit = truncate(sub, fit_chars(rect.width() - 24.0, 8.0).max(6));
     p.text(
@@ -339,7 +336,7 @@ fn stat_tile(
         Align2::LEFT_CENTER,
         sub_fit,
         mono_id(8.0),
-        DIM,
+        col_dim(),
     );
     if !spark.is_empty() {
         let area = Rect::from_min_max(
@@ -370,20 +367,26 @@ fn activity_card(app: &App, ui: &mut Ui) {
         let w = ui.available_width();
         let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 28.0), Sense::hover());
         let p = ui.painter_at(rect);
-        let tag_rect = paint_pill(&p, Pos2::new(rect.left(), rect.top() + 4.0), "01", LIME_DIM, false);
+        let tag_rect = paint_pill(
+            &p,
+            Pos2::new(rect.left(), rect.top() + 4.0),
+            "01",
+            col_accent_dim(),
+            false,
+        );
         p.text(
             Pos2::new(tag_rect.right() + 8.0, rect.center().y),
             Align2::LEFT_CENTER,
             "WRITE ACTIVITY",
-            disp(13.4, TEXT),
-            TEXT,
+            disp(13.4, col_text()),
+            col_text(),
         );
         p.text(
             Pos2::new(rect.right(), rect.center().y),
             Align2::RIGHT_CENTER,
             "LAST 14 DAYS  /  LOCAL TIME",
             mono_id(7.8),
-            FAINT,
+            col_faint(),
         );
 
         // Stats row: totals over the rolling window
@@ -412,29 +415,26 @@ fn activity_card(app: &App, ui: &mut Ui) {
 
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 20.0;
-            mini_stat(ui, "WRITES / 14D", &in_window.to_string(), LIME);
-            mini_stat(ui, "PEAK DAY", &format!("{peak}  {peak_label}"), TEXT);
-            mini_stat(ui, "TODAY", &counts[13].to_string(), MINT);
-            mini_stat(ui, "ACTIVE DAYS", &format!("{active_days}/14"), TEXT);
+            mini_stat(ui, "WRITES / 14D", &in_window.to_string(), col_accent());
+            mini_stat(ui, "PEAK DAY", &format!("{peak}  {peak_label}"), col_text());
+            mini_stat(ui, "TODAY", &counts[13].to_string(), col_mint());
+            mini_stat(ui, "ACTIVE DAYS", &format!("{active_days}/14"), col_text());
         });
         ui.add_space(4.0);
         let cw = ui.available_width();
         widgets::activity_chart(ui, &app.snap, cw, 108.0);
         ui.add_space(2.0);
-        let last = app
-            .snap
-            .stats
-            .as_ref()
-            .and_then(|s| s.latest_at.as_deref());
+        let last = app.snap.stats.as_ref().and_then(|s| s.latest_at.as_deref());
         ui.horizontal(|ui| {
-            ui.label(mono("LATEST WRITE", 7.8, FAINT));
+            ui.label(mono("LATEST WRITE", 7.8, col_faint()));
             ui.label(mono(
-                last.map(|v| fmt_date_time(Some(v))).unwrap_or_else(|| "-".into()),
+                last.map(|v| fmt_date_time(Some(v)))
+                    .unwrap_or_else(|| "-".into()),
                 8.4,
-                DIM,
+                col_dim(),
             ));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(mono("HOVER A BAR FOR THE EXACT COUNT", 7.4, FAINT));
+                ui.label(mono("HOVER A BAR FOR THE EXACT COUNT", 7.4, col_faint()));
             });
         });
     });
@@ -443,7 +443,7 @@ fn activity_card(app: &App, ui: &mut Ui) {
 fn mini_stat(ui: &mut Ui, label: &str, value: &str, color: Color32) {
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 1.0;
-        ui.label(mono(label, 7.6, FAINT));
+        ui.label(mono(label, 7.6, col_faint()));
         ui.label(mono(value, 12.4, color));
     });
 }
@@ -458,13 +458,19 @@ fn latest_captures(
         ui.horizontal(|ui| {
             let (rect, _) = ui.allocate_exact_size(Vec2::new(170.0, 24.0), Sense::hover());
             let p = ui.painter_at(rect);
-            let tag = paint_pill(&p, Pos2::new(rect.left(), rect.top() + 4.0), "02", LIME_DIM, false);
+            let tag = paint_pill(
+                &p,
+                Pos2::new(rect.left(), rect.top() + 4.0),
+                "02",
+                col_accent_dim(),
+                false,
+            );
             p.text(
                 Pos2::new(tag.right() + 8.0, rect.center().y),
                 Align2::LEFT_CENTER,
                 "LATEST CAPTURES",
-                disp(13.4, TEXT),
-                TEXT,
+                disp(13.4, col_text()),
+                col_text(),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ghost_button(ui, "OPEN LEDGER  ->", false).clicked() {
@@ -497,10 +503,10 @@ fn latest_captures(
             ui.label(mono(
                 format!("SHOWING 7 OF {}", ordered.len()),
                 7.8,
-                FAINT,
+                col_faint(),
             ));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(mono("CLICK A ROW TO INSPECT METADATA", 7.6, FAINT));
+                ui.label(mono("CLICK A ROW TO INSPECT METADATA", 7.6, col_faint()));
             });
         });
     });
@@ -511,13 +517,19 @@ fn signal_card(app: &App, ui: &mut Ui, stats: &ReqStats) {
         let w = ui.available_width();
         let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::hover());
         let p = ui.painter_at(rect);
-        let tag = paint_pill(&p, Pos2::new(rect.left(), rect.top() + 3.0), "03", LIME_DIM, false);
+        let tag = paint_pill(
+            &p,
+            Pos2::new(rect.left(), rect.top() + 3.0),
+            "03",
+            col_accent_dim(),
+            false,
+        );
         p.text(
             Pos2::new(tag.right() + 8.0, rect.center().y),
             Align2::LEFT_CENTER,
             "GATEWAY SIGNAL",
-            disp(13.4, TEXT),
-            TEXT,
+            disp(13.4, col_text()),
+            col_text(),
         );
 
         let (conn, label, col) = app.connect_status();
@@ -532,11 +544,11 @@ fn signal_card(app: &App, ui: &mut Ui, stats: &ReqStats) {
         // Signal header band
         let (band, _) = ui.allocate_exact_size(Vec2::new(w, 48.0), Sense::hover());
         let p = ui.painter_at(band);
-        p.rect_filled(band, CornerRadius::same(5), INK);
+        p.rect_filled(band, CornerRadius::same(5), col_ink());
         p.rect_stroke(
             band,
             CornerRadius::same(5),
-            Stroke::new(1.0, RULE_SOFT),
+            Stroke::new(1.0, col_rule_soft()),
             egui::StrokeKind::Inside,
         );
         pulse_dot(
@@ -557,14 +569,18 @@ fn signal_card(app: &App, ui: &mut Ui, stats: &ReqStats) {
             Align2::LEFT_CENTER,
             truncate(&host, fit_chars(band.width() - 110.0, 8.0)),
             mono_id(8.0),
-            DIM,
+            col_dim(),
         );
         p.text(
             Pos2::new(band.right() - 10.0, band.center().y),
             Align2::RIGHT_CENTER,
             format!("{} ms", app.snap.latency_ms),
             mono_id(11.4),
-            if app.snap.latency_ms < 400 { TEXT } else { GOLD },
+            if app.snap.latency_ms < 400 {
+                col_text()
+            } else {
+                col_gold()
+            },
         );
 
         ui.add_space(2.0);
@@ -634,14 +650,27 @@ fn signal_card(app: &App, ui: &mut Ui, stats: &ReqStats) {
         // request quality strip
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 14.0;
-            mini_stat(ui, "AVG", &format!("{:.0} ms", stats.avg), TEXT);
-            mini_stat(ui, "P95", &format!("{:.0} ms", stats.p95), if stats.p95 > 500.0 { GOLD } else { TEXT });
-            mini_stat(ui, "MAX", &format!("{:.0} ms", stats.max), DIM);
+            mini_stat(ui, "AVG", &format!("{:.0} ms", stats.avg), col_text());
+            mini_stat(
+                ui,
+                "P95",
+                &format!("{:.0} ms", stats.p95),
+                if stats.p95 > 500.0 {
+                    col_gold()
+                } else {
+                    col_text()
+                },
+            );
+            mini_stat(ui, "MAX", &format!("{:.0} ms", stats.max), col_dim());
             mini_stat(
                 ui,
                 "4XX/5XX",
                 &stats.errors.to_string(),
-                if stats.errors > 0 { GOLD } else { MINT },
+                if stats.errors > 0 {
+                    col_gold()
+                } else {
+                    col_mint()
+                },
             );
         });
         let _ = conn;
@@ -653,13 +682,19 @@ fn vps_card(app: &App, ui: &mut Ui) {
         let w = ui.available_width();
         let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 26.0), Sense::hover());
         let p = ui.painter_at(rect);
-        let tag = paint_pill(&p, Pos2::new(rect.left(), rect.top() + 3.0), "04", LIME_DIM, false);
+        let tag = paint_pill(
+            &p,
+            Pos2::new(rect.left(), rect.top() + 3.0),
+            "04",
+            col_accent_dim(),
+            false,
+        );
         p.text(
             Pos2::new(tag.right() + 8.0, rect.center().y),
             Align2::LEFT_CENTER,
             "VPS TELEMETRY",
-            disp(13.4, TEXT),
-            TEXT,
+            disp(13.4, col_text()),
+            col_text(),
         );
 
         match (&app.snap.vps, &app.snap.vps_error) {
@@ -669,11 +704,11 @@ fn vps_card(app: &App, ui: &mut Ui) {
                 let sy = (w * 0.24).clamp(44.0, 62.0);
                 let (band, _) = ui.allocate_exact_size(Vec2::new(w, sy), Sense::hover());
                 let p = ui.painter_at(band);
-                let accent = if running { MINT } else { CORAL };
+                let accent = if running { col_mint() } else { col_coral() };
                 let cx = band.left() + 44.0;
                 let cy = band.center().y;
                 let radius = (sy * 0.34).clamp(17.0, 23.0);
-                p.circle_stroke(Pos2::new(cx, cy), radius, Stroke::new(2.4, RULE_SOFT));
+                p.circle_stroke(Pos2::new(cx, cy), radius, Stroke::new(2.4, col_rule_soft()));
                 let frac = if running { 0.72 } else { 0.18 };
                 draw_arc(
                     &p,
@@ -702,14 +737,14 @@ fn vps_card(app: &App, ui: &mut Ui) {
                     Align2::LEFT_TOP,
                     format!("UP {}", uptime_since(v.run_started_at.as_deref())),
                     mono_id(9.4),
-                    TEXT,
+                    col_text(),
                 );
                 p.text(
                     Pos2::new(band.left() + 88.0, band.top() + 40.0),
                     Align2::LEFT_TOP,
                     format!("SINCE {}", fmt_date_time(v.run_started_at.as_deref())),
                     mono_id(7.8),
-                    FAINT,
+                    col_faint(),
                 );
                 ui.add_space(2.0);
                 kv_row(
@@ -726,45 +761,49 @@ fn vps_card(app: &App, ui: &mut Ui) {
                     kv_row(ui, "Cooldown until", &fmt_date_time(Some(cd)));
                 }
                 if let Some(upd) = v.updated_at.as_deref() {
-                    kv_row(ui, "Updated", &format!("{} ({})", fmt_date_time(Some(upd)), fmt_relative(Some(upd))));
+                    kv_row(
+                        ui,
+                        "Updated",
+                        &format!("{} ({})", fmt_date_time(Some(upd)), fmt_relative(Some(upd))),
+                    );
                 }
             }
             (None, Some(err)) => {
                 let (band, _) = ui.allocate_exact_size(Vec2::new(w, 54.0), Sense::hover());
                 let p = ui.painter_at(band);
-                p.rect_filled(band, CornerRadius::same(5), tint(GOLD, 14));
+                p.rect_filled(band, CornerRadius::same(5), tint(col_gold(), 14));
                 p.text(
                     Pos2::new(band.left() + 12.0, band.top() + 12.0),
                     Align2::LEFT_TOP,
                     "TELEMETRY UNAVAILABLE",
                     mono_id(9.4),
-                    GOLD,
+                    col_gold(),
                 );
                 p.text(
                     Pos2::new(band.left() + 12.0, band.top() + 28.0),
                     Align2::LEFT_TOP,
                     truncate(err, fit_chars(w - 24.0, 8.0)),
                     mono_id(8.0),
-                    DIM,
+                    col_dim(),
                 );
             }
             (None, None) => {
                 let (band, _) = ui.allocate_exact_size(Vec2::new(w, 50.0), Sense::hover());
                 let p = ui.painter_at(band);
-                p.rect_filled(band, CornerRadius::same(5), INK);
+                p.rect_filled(band, CornerRadius::same(5), col_ink());
                 p.text(
                     Pos2::new(band.center().x, band.center().y - 7.0),
                     Align2::CENTER_CENTER,
                     "NOT LINKED",
                     mono_id(9.2),
-                    DIM,
+                    col_dim(),
                 );
                 p.text(
                     Pos2::new(band.center().x, band.center().y + 8.0),
                     Align2::CENTER_CENTER,
                     "Add InstaBox key + machine ID in Settings",
                     mono_id(7.8),
-                    FAINT,
+                    col_faint(),
                 );
             }
         }
@@ -781,7 +820,8 @@ fn ingest_card(app: &App, ui: &mut Ui) {
             .map(|s| s.agents.iter().map(|f| (f.id.clone(), f.count)).collect())
             .unwrap_or_default();
         if rows.is_empty() {
-            let mut counts: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+            let mut counts: std::collections::BTreeMap<String, u64> =
+                std::collections::BTreeMap::new();
             for m in &app.snap.memories {
                 if let Some(a) = &m.agent_id {
                     *counts.entry(a.clone()).or_default() += 1;
@@ -791,7 +831,14 @@ fn ingest_card(app: &App, ui: &mut Ui) {
         }
         rows.sort_by(|a, b| b.1.cmp(&a.1));
         let total: u64 = rows.iter().map(|r| r.1).sum::<u64>().max(1);
-        let palette = [LIME, CYAN, GOLD, MINT, CORAL, DIM];
+        let palette = [
+            col_accent(),
+            col_cyan(),
+            col_gold(),
+            col_mint(),
+            col_coral(),
+            col_dim(),
+        ];
         for (i, (name, count)) in rows.iter().take(6).enumerate() {
             let col = palette[i % palette.len()];
             let w = ui.available_width();
@@ -807,14 +854,18 @@ fn ingest_card(app: &App, ui: &mut Ui) {
                 Align2::LEFT_CENTER,
                 truncate(name, 18),
                 mono_id(9.4),
-                TEXT,
+                col_text(),
             );
             p.text(
                 Pos2::new(row.right() - 4.0, row.center().y),
                 Align2::RIGHT_CENTER,
-                format!("{}  /  {:.0}%", count, (*count as f64 / total as f64) * 100.0),
+                format!(
+                    "{}  /  {:.0}%",
+                    count,
+                    (*count as f64 / total as f64) * 100.0
+                ),
                 mono_id(8.6),
-                DIM,
+                col_dim(),
             );
             let bar_w = row.width() - 128.0;
             if bar_w > 20.0 {
@@ -822,7 +873,7 @@ fn ingest_card(app: &App, ui: &mut Ui) {
                     Pos2::new(row.left() + 112.0, row.center().y - 2.5),
                     Vec2::new(bar_w, 5.0),
                 );
-                p.rect_filled(bar, CornerRadius::same(2), RULE_SOFT);
+                p.rect_filled(bar, CornerRadius::same(2), col_rule_soft());
                 let fill = Rect::from_min_size(
                     bar.min,
                     Vec2::new((bar_w * (*count as f32 / total as f32)).max(2.0), 5.0),
@@ -831,7 +882,11 @@ fn ingest_card(app: &App, ui: &mut Ui) {
             }
         }
         if rows.is_empty() {
-            ui.label(mono("No agent facets returned by /v1/stats.", 8.4, DIM));
+            ui.label(mono(
+                "No agent facets returned by /v1/stats.",
+                8.4,
+                col_dim(),
+            ));
         }
     });
 }

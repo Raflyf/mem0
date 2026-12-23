@@ -13,6 +13,14 @@ fn default_instabox_base() -> String {
     "https://api.instabox.sh".to_string()
 }
 
+fn default_theme() -> String {
+    "graphite".to_string()
+}
+
+fn default_accent() -> String {
+    crate::theme::DEFAULT_ACCENT.to_string()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
@@ -29,6 +37,14 @@ pub struct Config {
     pub refresh_secs: u64,
     #[serde(default = "default_true")]
     pub auto_refresh: bool,
+    #[serde(default = "default_theme")]
+    pub theme: String,
+    #[serde(default = "default_accent")]
+    pub accent_hex: String,
+    #[serde(default = "default_true")]
+    pub ambient_motion: bool,
+    #[serde(default)]
+    pub dismissed_update: String,
 }
 
 impl Default for Config {
@@ -41,6 +57,10 @@ impl Default for Config {
             instabox_api_base: default_instabox_base(),
             refresh_secs: default_refresh(),
             auto_refresh: true,
+            theme: default_theme(),
+            accent_hex: default_accent(),
+            ambient_motion: true,
+            dismissed_update: String::new(),
         }
     }
 }
@@ -80,14 +100,20 @@ impl Config {
 
     pub fn save(&self) -> Result<PathBuf, String> {
         let dir = Self::config_dir();
-        std::fs::create_dir_all(&dir).map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("Could not create {}: {e}", dir.display()))?;
         let path = dir.join("config.json");
         let raw = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        std::fs::write(&path, raw).map_err(|e| format!("Could not write {}: {e}", path.display()))?;
+        std::fs::write(&path, raw)
+            .map_err(|e| format!("Could not write {}: {e}", path.display()))?;
         Ok(path)
     }
 
     pub fn trimmed_gateway(&self) -> String {
         self.gateway_url.trim().trim_end_matches('/').to_string()
+    }
+
+    pub fn theme_id(&self) -> crate::theme::ThemeId {
+        crate::theme::ThemeId::from_key(&self.theme)
     }
 }

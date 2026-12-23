@@ -1,10 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod ambient;
 mod api;
 mod app;
 mod config;
 mod model;
 mod theme;
+mod update;
 mod views;
 mod widgets;
 
@@ -32,11 +34,28 @@ fn main() -> eframe::Result {
         println!("mem0-monitor {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
+    if std::env::args().any(|a| a == "--check-update") {
+        attach_console();
+        match update::check_for_update() {
+            Ok(check) => {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&check).unwrap_or_default()
+                );
+                std::process::exit(0);
+            }
+            Err(err) => {
+                eprintln!("update check failed: {err}");
+                std::process::exit(2);
+            }
+        }
+    }
     if std::env::args().any(|a| a == "--selftest") {
         attach_console();
         let cfg = config::Config::load();
         let snap = api::fetch_snapshot(&cfg);
         let report = serde_json::json!({
+            "app_version": update::current_version(),
             "conn": format!("{:?}", snap.conn.unwrap_or(model::Conn::Unknown)),
             "health_version": snap.health.as_ref().and_then(|h| h.version.clone()),
             "total": snap.memories_total,
@@ -48,7 +67,10 @@ fn main() -> eframe::Result {
             "latency_ms": snap.latency_ms,
             "errors": snap.errors,
         });
-        println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).unwrap_or_default()
+        );
         let healthy = snap.conn == Some(model::Conn::Online) && snap.memories_total > 0;
         std::process::exit(if healthy { 0 } else { 2 });
     }
@@ -56,9 +78,18 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Mem0 Monitor")
-            .with_inner_size([1120.0, 600.0])
-            .with_min_inner_size([920.0, 560.0])
+            .with_inner_size([1240.0, 790.0])
+            .with_min_inner_size([1060.0, 680.0])
+            // Transparent-capable surface for the Acrylic Glass theme (native
+            // blur backdrop); opaque themes paint every pixel over it.
+            .with_transparent(true)
             .with_icon(Arc::new(build_icon())),
+        // Glow/OpenGL is the lightest backend for this 2D UI: no depth or
+        // stencil buffers and no MSAA (egui feathers its own shapes).
+        renderer: eframe::Renderer::Glow,
+        multisampling: 0,
+        depth_buffer: 0,
+        stencil_buffer: 0,
         ..Default::default()
     };
     eframe::run_native(
@@ -82,7 +113,11 @@ fn build_icon() -> eframe::egui::IconData {
                 continue;
             }
             let mut color = bg;
-            for (cx, cy, r) in [(17.0f32, 32.0f32, 4.2f32), (32.0, 32.0, 6.0), (47.0, 32.0, 4.2)] {
+            for (cx, cy, r) in [
+                (17.0f32, 32.0f32, 4.2f32),
+                (32.0, 32.0, 6.0),
+                (47.0, 32.0, 4.2),
+            ] {
                 let d = ((px - cx).powi(2) + (py - cy).powi(2)).sqrt();
                 if d <= r {
                     color = if d <= r - 1.6 { eye } else { ring };

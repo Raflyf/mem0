@@ -65,7 +65,13 @@ pub fn entities(app: &mut App, ui: &mut Ui) {
             let w = ui.available_width();
             let (bar, _) = ui.allocate_exact_size(Vec2::new(w, 8.0), Sense::hover());
             let p = ui.painter_at(bar);
-            let palette = [LIME, CYAN, GOLD, MINT, CORAL];
+            let palette = [
+                col_accent(),
+                col_cyan(),
+                col_gold(),
+                col_mint(),
+                col_coral(),
+            ];
             let mut x = bar.left();
             for (i, (_, count)) in counts.iter().enumerate() {
                 let seg = (bar.width() * (*count as f32 / total_ent as f32)).max(2.0);
@@ -73,7 +79,10 @@ pub fn entities(app: &mut App, ui: &mut Ui) {
                 if seg <= 0.0 {
                     break;
                 }
-                let r = Rect::from_min_size(Pos2::new(x, bar.top()), Vec2::new((seg - 2.0).max(1.0), 8.0));
+                let r = Rect::from_min_size(
+                    Pos2::new(x, bar.top()),
+                    Vec2::new((seg - 2.0).max(1.0), 8.0),
+                );
                 p.rect_filled(r, CornerRadius::same(2), palette[i % palette.len()]);
                 x += seg;
             }
@@ -82,10 +91,16 @@ pub fn entities(app: &mut App, ui: &mut Ui) {
         card().show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
-                filter_input(ui, "find", "entity id or name ...", &mut app.ent_search, 260.0);
+                filter_input(
+                    ui,
+                    "find",
+                    "entity id or name ...",
+                    &mut app.ent_search,
+                    260.0,
+                );
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    ui.label(mono("ORDER", 7.8, FAINT));
+                    ui.label(mono("ORDER", 7.8, col_faint()));
                     for sort in EntSort::ALL {
                         if ghost_button(ui, sort.label(), app.ent_sort == sort).clicked() {
                             app.ent_sort = sort;
@@ -135,7 +150,7 @@ pub fn entities(app: &mut App, ui: &mut Ui) {
                         ui.painter().rect_stroke(
                             resp.rect,
                             CornerRadius::same(3),
-                            Stroke::new(1.0, LIME_DIM),
+                            Stroke::new(1.0, col_accent_dim()),
                             egui::StrokeKind::Inside,
                         );
                     }
@@ -149,7 +164,8 @@ pub fn entities(app: &mut App, ui: &mut Ui) {
                     app.selected_request = None;
                 }
                 if let Some(step) = widgets::pager(ui, app.ent_page, pages, start, end, total) {
-                    app.ent_page = ((app.ent_page as i32) + step).clamp(0, pages as i32 - 1) as usize;
+                    app.ent_page =
+                        ((app.ent_page as i32) + step).clamp(0, pages as i32 - 1) as usize;
                 }
             }
         });
@@ -173,20 +189,24 @@ pub fn entity_drawer(app: &mut App, ui: &mut Ui) {
 
     let (head, _) = ui.allocate_exact_size(Vec2::new(w, 52.0), Sense::hover());
     let p = ui.painter_at(head);
-    p.hline(head.x_range(), head.bottom() - 0.5, Stroke::new(1.0, RULE));
+    p.hline(
+        head.x_range(),
+        head.bottom() - 0.5,
+        Stroke::new(1.0, col_rule()),
+    );
     p.text(
         Pos2::new(head.left() + 16.0, head.top() + 12.0),
         Align2::LEFT_TOP,
         "ENTITY PROFILE",
         mono_id(9.0),
-        LIME,
+        col_accent(),
     );
     p.text(
         Pos2::new(head.left() + 16.0, head.top() + 27.0),
         Align2::LEFT_TOP,
         format!("{}  /  {}", kind.to_uppercase(), truncate(&e.id, 24)),
         mono_id(7.8),
-        FAINT,
+        col_faint(),
     );
     let close_rect = Rect::from_min_size(
         Pos2::new(head.right() - 38.0, head.top() + 11.0),
@@ -195,16 +215,27 @@ pub fn entity_drawer(app: &mut App, ui: &mut Ui) {
     let close = ui.interact(close_rect, ui.id().with("drawer_close_ent"), Sense::click());
     let cp = ui.painter_at(close_rect);
     if close.hovered() {
-        cp.rect_filled(close_rect, CornerRadius::same(4), CARD_HI);
+        cp.rect_filled(close_rect, CornerRadius::same(4), col_card_hi());
     }
     cp.rect_stroke(
         close_rect,
         CornerRadius::same(4),
-        Stroke::new(1.0, if close.hovered() { RED } else { RULE }),
+        Stroke::new(
+            1.0,
+            if close.hovered() {
+                col_red()
+            } else {
+                col_rule()
+            },
+        ),
         egui::StrokeKind::Inside,
     );
     let cc = close_rect.center();
-    let xcol = if close.hovered() { RED } else { DIM };
+    let xcol = if close.hovered() {
+        col_red()
+    } else {
+        col_dim()
+    };
     cp.line_segment(
         [cc + Vec2::new(-4.0, -4.0), cc + Vec2::new(4.0, 4.0)],
         Stroke::new(1.4, xcol),
@@ -259,33 +290,33 @@ pub fn entity_drawer(app: &mut App, ui: &mut Ui) {
                             ui.label(mono(
                                 format!("{} MEMORIES", fmt_count(count)),
                                 10.4,
-                                TEXT,
+                                col_text(),
                             ));
                         });
                     });
                     ui.add_space(10.0);
-                    ui.label(egui::RichText::new(&label).font(disp(20.0, TEXT)).color(TEXT));
+                    ui.label(
+                        egui::RichText::new(&label)
+                            .font(disp(20.0, col_text()))
+                            .color(col_text()),
+                    );
                     ui.add_space(2.0);
-                    ui.label(mono(&e.id, 9.0, DIM));
+                    ui.label(mono(&e.id, 9.0, col_dim()));
                     ui.add_space(10.0);
                     hairline(ui);
                     ui.add_space(8.0);
                     kv_row(ui, "Type", &kind);
                     kv_row(ui, "Memories", &fmt_count(count));
                     kv_row(ui, "Updated", &fmt_date_time(e.updated_at.as_deref()));
-                    kv_row(
-                        ui,
-                        "Relative",
-                        &fmt_relative(e.updated_at.as_deref()),
-                    );
+                    kv_row(ui, "Relative", &fmt_relative(e.updated_at.as_deref()));
 
                     ui.add_space(8.0);
-                    ui.label(mono("SHARE OF LARGEST NODE", 8.0, LIME_DIM));
+                    ui.label(mono("SHARE OF LARGEST NODE", 8.0, col_accent_dim()));
                     ui.add_space(4.0);
                     let w = ui.available_width();
                     let (bar, _) = ui.allocate_exact_size(Vec2::new(w, 10.0), Sense::hover());
                     let p = ui.painter_at(bar);
-                    p.rect_filled(bar, CornerRadius::same(3), RULE_SOFT);
+                    p.rect_filled(bar, CornerRadius::same(3), col_rule_soft());
                     let frac = (count as f32 / max_count as f32).clamp(0.0, 1.0);
                     if frac > 0.0 {
                         let fill = Rect::from_min_size(
@@ -299,13 +330,9 @@ pub fn entity_drawer(app: &mut App, ui: &mut Ui) {
                     ui.add_space(8.0);
 
                     ui.horizontal(|ui| {
-                        ui.label(mono("LINKED RECORDS", 8.0, LIME_DIM));
+                        ui.label(mono("LINKED RECORDS", 8.0, col_accent_dim()));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(mono(
-                                format!("{} LOADED", related.len()),
-                                7.8,
-                                FAINT,
-                            ));
+                            ui.label(mono(format!("{} LOADED", related.len()), 7.8, col_faint()));
                         });
                     });
                     ui.add_space(4.0);
@@ -313,7 +340,7 @@ pub fn entity_drawer(app: &mut App, ui: &mut Ui) {
                         ui.label(mono(
                             "No loaded memory references this entity directly.",
                             8.6,
-                            DIM,
+                            col_dim(),
                         ));
                     } else {
                         for (i, m) in related.iter().take(8).enumerate() {
