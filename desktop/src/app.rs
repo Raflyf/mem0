@@ -280,6 +280,7 @@ pub struct App {
     // Appearance
     pub theme: ThemeId,
     pub theme_anim: Option<ThemeAnim>,
+    pub tab_anim_start: Option<Instant>,
     pub accent_input: String,
 
     // Detail drawer
@@ -353,6 +354,7 @@ impl App {
             mem_kind: String::new(),
             theme: active_theme,
             theme_anim: None,
+            tab_anim_start: Some(Instant::now()),
             accent_input,
             req_search: String::new(),
             req_method: String::new(),
@@ -808,6 +810,7 @@ impl App {
             return;
         }
         self.tab = tab;
+        self.tab_anim_start = Some(Instant::now());
         self.selected_memory = None;
         self.selected_request = None;
         self.selected_entity = None;
@@ -1588,6 +1591,9 @@ impl App {
                         p.circle_filled(dot, 3.0, col_accent());
                         p.circle_stroke(dot, 5.2, Stroke::new(1.0, tint(col_accent(), 120)));
                     }
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                    }
                     if resp.clicked() {
                         self.goto(tab);
                     }
@@ -1717,6 +1723,9 @@ impl App {
                     draw_arc(&p, c, 5.2, 0.7, 5.1, Stroke::new(1.4, ic));
                     let tip = c + Vec2::new(5.1f32.cos(), 5.1f32.sin()) * 5.2;
                     p.circle_filled(tip, 1.5, ic);
+                }
+                if ring_resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
                 if ring_resp.clicked() {
                     self.refresh();
@@ -1848,6 +1857,9 @@ impl App {
                     4.4,
                     lerp_color(col_dim(), col_accent(), on_t),
                 );
+                if auto_resp.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
                 if auto_resp.clicked() {
                     self.cfg.auto_refresh = !self.cfg.auto_refresh;
                     self.draft.auto_refresh = self.cfg.auto_refresh;
@@ -2371,15 +2383,50 @@ impl eframe::App for App {
             }
         }
 
+        let tab_t = match self.tab_anim_start {
+            Some(st) => {
+                let raw = st.elapsed().as_secs_f32() / 0.24;
+                if raw >= 1.0 {
+                    self.tab_anim_start = None;
+                    1.0
+                } else {
+                    ease_out_cubic(raw)
+                }
+            }
+            None => 1.0,
+        };
+        let slide_top = ((1.0 - tab_t) * 10.0).round() as i8;
+
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(col_ink()).inner_margin(Margin::same(0)))
-            .show(root, |ui| match self.tab {
-                Tab::Overview => views::overview(self, ui),
-                Tab::Memories => views::memories(self, ui),
-                Tab::Requests => views::requests(self, ui),
-                Tab::Entities => views::entities(self, ui),
-                Tab::Intel => views::intel(self, ui),
-                Tab::Settings => views::settings(self, ui),
+            .frame(
+                Frame::new()
+                    .fill(col_ink())
+                    .inner_margin(Margin { left: 0, right: 0, top: slide_top, bottom: 0 }),
+            )
+            .show(root, |ui| {
+                let panel_rect = ui.max_rect();
+                match self.tab {
+                    Tab::Overview => views::overview(self, ui),
+                    Tab::Memories => views::memories(self, ui),
+                    Tab::Requests => views::requests(self, ui),
+                    Tab::Entities => views::entities(self, ui),
+                    Tab::Intel => views::intel(self, ui),
+                    Tab::Settings => views::settings(self, ui),
+                }
+                if tab_t < 0.999 {
+                    let vp = ui.ctx().layer_painter(egui::LayerId::new(
+                        egui::Order::Foreground,
+                        egui::Id::unique("tab_transition_veil"),
+                    ));
+                    let veil_alpha = ((1.0 - tab_t) * 155.0) as u8;
+                    vp.rect_filled(panel_rect, CornerRadius::ZERO, tint(col_ink(), veil_alpha));
+                    let line_w = panel_rect.width() * (0.18 + 0.82 * tab_t);
+                    vp.rect_filled(
+                        Rect::from_min_size(panel_rect.left_top(), Vec2::new(line_w, 2.0)),
+                        CornerRadius::ZERO,
+                        tint(col_accent(), ((1.0 - tab_t) * 210.0) as u8),
+                    );
+                }
             });
 
         let now = ctx.input(|i| i.time) as f32;
@@ -2391,12 +2438,12 @@ impl eframe::App for App {
         self.toast_overlay(&ctx);
 
         // Repaint budget: animate only when something is actually moving.
-        if self.loading {
+        if self.tab_anim_start.is_some() || self.theme_anim.is_some() {
+            ctx.request_repaint();
+        } else if self.loading {
             ctx.request_repaint_after(Duration::from_millis(33));
         } else if self.toast.is_some() {
             ctx.request_repaint_after(Duration::from_millis(50));
-        } else if self.theme_anim.is_some() {
-            ctx.request_repaint();
         } else if !visible {
             ctx.request_repaint_after(Duration::from_millis(1000));
         } else if self.cfg.ambient_motion && self.theme.ambient() != AmbientKind::None {

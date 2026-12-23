@@ -970,6 +970,9 @@ pub fn primary_button(ui: &mut Ui, label: &str) -> egui::Response {
         .layout_no_wrap(label.to_string(), mono_id(10.0), col_on_accent());
     let size = Vec2::new(galley.size().x + 28.0, 32.0);
     let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     let p = ui.painter_at(rect);
     let hover_t = anim_bool(ui.ctx(), resp.id.with("hover"), resp.hovered(), 0.14);
     let press_t = anim_bool(
@@ -978,10 +981,11 @@ pub fn primary_button(ui: &mut Ui, label: &str) -> egui::Response {
         resp.is_pointer_button_down_on(),
         0.07,
     );
+    let draw_rect = rect.translate(Vec2::new(0.0, -0.8 * hover_t + 1.0 * press_t));
     let mut fill = lerp_color(col_accent(), Color32::WHITE, hover_t * 0.16);
     fill = lerp_color(fill, Color32::BLACK, press_t * 0.12);
-    p.rect_filled(rect, CornerRadius::same(6), fill);
-    p.galley(rect.center() - galley.size() / 2.0, galley, col_on_accent());
+    p.rect_filled(draw_rect, CornerRadius::same(6), fill);
+    p.galley(draw_rect.center() - galley.size() / 2.0, galley, col_on_accent());
     resp
 }
 

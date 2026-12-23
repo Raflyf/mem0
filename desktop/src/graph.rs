@@ -63,23 +63,25 @@ pub fn layout(nodes: &[GraphNode], edges: &[GraphEdge]) -> Vec<(f32, f32)> {
     let mut pos: Vec<(f32, f32)> = vec![(0.0, 0.0); n];
     let golden = 2.399_963_2_f32;
     for (i, node) in nodes.iter().enumerate() {
-        let angle = hash_unit(&node.id) * TAU + i as f32 * golden * 0.07;
-        let radius = 120.0 + 320.0 * (hash_unit(&node.label).sqrt()) + 18.0 * (i as f32).sqrt();
+        let angle = hash_unit(&node.id) * TAU + i as f32 * golden * 0.13;
+        let base_r = if degree[i] == 0 { 420.0 } else { 40.0 };
+        let radius = base_r + 360.0 * (hash_unit(&node.label).sqrt()) + 28.0 * (i as f32).sqrt();
         pos[i] = (radius * angle.cos(), radius * angle.sin());
     }
 
-    let width = 900.0_f32;
-    let k = (width * width / n as f32).sqrt().max(24.0);
-    let gravity = 0.028_f32;
-    let iterations = if n > 220 { 150 } else { 190 };
+    // Generous ideal spacing + gentle gravity keeps clusters airy and edges readable.
+    let width = 1280.0_f32;
+    let k = (width * width / n as f32).sqrt().max(52.0);
+    let gravity = 0.008_f32;
+    let iterations = if n > 220 { 160 } else { 210 };
     let mut disp: Vec<(f32, f32)> = vec![(0.0, 0.0); n];
-    let mut temp = k * 0.55;
+    let mut temp = k * 0.72;
 
     for iter in 0..iterations {
         for slot in disp.iter_mut() {
             *slot = (0.0, 0.0);
         }
-        // Repulsion between every pair (O(n^2), fine for <= 1000 nodes).
+        // Stronger repulsion between every pair prevents doughnut/blob crowding.
         for i in 0..n {
             for j in (i + 1)..n {
                 let mut dx = pos[i].0 - pos[j].0;
@@ -90,7 +92,7 @@ pub fn layout(nodes: &[GraphNode], edges: &[GraphEdge]) -> Vec<(f32, f32)> {
                     dy = 0.01 + hash_unit(&nodes[j].id) * 0.02;
                     dist = (dx * dx + dy * dy).sqrt().max(0.01);
                 }
-                let force = (k * k) / dist;
+                let force = (k * k * 1.55) / dist;
                 let fx = dx / dist * force;
                 let fy = dy / dist * force;
                 disp[i].0 += fx;
@@ -99,12 +101,12 @@ pub fn layout(nodes: &[GraphNode], edges: &[GraphEdge]) -> Vec<(f32, f32)> {
                 disp[j].1 -= fy;
             }
         }
-        // Attraction along edges.
+        // Attraction along edges pulls linked clusters together clearly.
         for &(a, b) in &links {
             let dx = pos[a].0 - pos[b].0;
             let dy = pos[a].1 - pos[b].1;
             let dist = (dx * dx + dy * dy).sqrt().max(0.01);
-            let force = (dist * dist) / k * 0.85;
+            let force = (dist * dist) / (k * 1.35) * 0.72;
             let fx = dx / dist * force;
             let fy = dy / dist * force;
             disp[a].0 -= fx;
@@ -112,9 +114,9 @@ pub fn layout(nodes: &[GraphNode], edges: &[GraphEdge]) -> Vec<(f32, f32)> {
             disp[b].0 += fx;
             disp[b].1 += fy;
         }
-        // Gravity keeps disconnected components from drifting to infinity.
+        // Light gravity anchors components without crushing unconnected nodes into a ring.
         for i in 0..n {
-            let g = if degree[i] == 0 { gravity * 1.6 } else { gravity };
+            let g = if degree[i] == 0 { gravity * 0.45 } else { gravity };
             disp[i].0 -= pos[i].0 * g * k;
             disp[i].1 -= pos[i].1 * g * k;
         }
@@ -127,7 +129,38 @@ pub fn layout(nodes: &[GraphNode], edges: &[GraphEdge]) -> Vec<(f32, f32)> {
             pos[i].0 += disp[i].0 / len * step;
             pos[i].1 += disp[i].1 / len * step;
         }
-        temp *= 0.985;
+        temp *= 0.986;
+    }
+
+    // Post-layout anti-overlap relaxation so nodes never stack on top of each other.
+    let min_sep = k * 0.78;
+    for _ in 0..22 {
+        let mut moved = false;
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let mut dx = pos[i].0 - pos[j].0;
+                let mut dy = pos[i].1 - pos[j].1;
+                let mut dist = (dx * dx + dy * dy).sqrt();
+                if dist < min_sep {
+                    if dist < 0.001 {
+                        dx = 0.01 + hash_unit(&nodes[i].id) * 0.02;
+                        dy = 0.01 + hash_unit(&nodes[j].id) * 0.02;
+                        dist = (dx * dx + dy * dy).sqrt().max(0.001);
+                    }
+                    let push = (min_sep - dist) * 0.45;
+                    let nx = dx / dist * push;
+                    let ny = dy / dist * push;
+                    pos[i].0 += nx;
+                    pos[i].1 += ny;
+                    pos[j].0 -= nx;
+                    pos[j].1 -= ny;
+                    moved = true;
+                }
+            }
+        }
+        if !moved {
+            break;
+        }
     }
 
     // Recenter on the centroid and normalize the largest extent to 1.0.

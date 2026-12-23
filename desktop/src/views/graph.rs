@@ -121,7 +121,7 @@ fn node_matches(node: &GraphNode, query: &str, kind: &str, app_filter: &str) -> 
 }
 
 fn node_radius(degree: u32) -> f32 {
-    (3.8 + (degree as f32).sqrt() * 1.9).clamp(4.0, 11.5)
+    (2.5 + (degree as f32).sqrt() * 1.35).clamp(2.6, 7.6)
 }
 
 fn kind_filter_chip(ui: &mut Ui, label: &str, dot: Option<Color32>, active: bool) -> Response {
@@ -492,7 +492,7 @@ fn draw_graph(
     }
 
     // Build screen-space positions and index edge endpoints once per frame.
-    let base = (rect.width().min(rect.height()) * 0.44).max(40.0);
+    let base = (rect.width().min(rect.height()) * 0.48).max(40.0);
     let scale = base * app.graph_zoom;
     let center = rect.center() + Vec2::new(app.graph_pan.0, app.graph_pan.1);
 
@@ -643,18 +643,24 @@ fn draw_graph(
         } else if filter_active {
             if both_match {
                 (
-                    if edge.implicit { 95 } else { 155 },
-                    if edge.implicit { 1.0 } else { 1.3 },
+                    if edge.implicit { 130 } else { 195 },
+                    if edge.implicit { 1.1 } else { 1.5 },
                 )
             } else {
-                (16, 0.7)
+                (18, 0.7)
             }
         } else if edge.implicit {
-            (85, 0.95)
+            (125, 1.05)
         } else {
-            (165, 1.3)
+            (215, 1.55)
         };
         p.line_segment([pa, pb], Stroke::new(width, tint(col, alpha)));
+        // Subtle luminous highlight on active neighbor edges.
+        if let Some(fi) = focus_idx {
+            if a == fi || b == fi {
+                p.line_segment([pa, pb], Stroke::new(width + 2.4, tint(col, 42)));
+            }
+        }
     }
 
     // Nodes.
@@ -690,10 +696,13 @@ fn draw_graph(
 
         let col = graph_kind_color(&node.kind);
         if is_selected {
-            p.circle_filled(sp, r + 5.5, tint(col, 48));
-            p.circle_stroke(sp, r + 3.0, Stroke::new(1.4, col_text()));
+            p.circle_filled(sp, r + 6.5, tint(col, 52));
+            p.circle_stroke(sp, r + 3.4, Stroke::new(1.5, col_text()));
         } else if is_hovered {
-            p.circle_stroke(sp, r + 2.6, Stroke::new(1.2, tint(col_text(), 210)));
+            p.circle_filled(sp, r + 5.0, tint(col, 44));
+            p.circle_stroke(sp, r + 2.8, Stroke::new(1.2, tint(col_text(), 220)));
+        } else if alpha > 160 && degrees[i] >= 5 {
+            p.circle_filled(sp, r + 2.6, tint(col, 24));
         }
         if node.superseded {
             p.circle_filled(sp, r, tint(col_surface(), alpha));
@@ -882,164 +891,176 @@ fn draw_inspector(app: &App, ui: &mut Ui, width: f32, height: f32) -> InspectorA
     let has_memory = app.snap.memories.iter().any(|m| m.id == node.id);
     let mut action = InspectorAction::None;
 
-    ui.allocate_ui(Vec2::new(width, height), |ui| {
-        ui.set_min_size(Vec2::new(width, height));
-        ui.set_max_size(Vec2::new(width, height));
-        card()
-            .inner_margin(Margin::same(12))
-            .show(ui, |ui| {
-                ui.set_height((height - 26.0).max(200.0));
-                ui.horizontal(|ui| {
-                    ui.label(mono("NODE DETAIL", 8.6, col_accent()));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ghost_button(ui, "X", false).clicked() {
-                            action = InspectorAction::Close;
-                        }
+    ui.allocate_ui_with_layout(
+        Vec2::new(width, height),
+        Layout::top_down(Align::Min),
+        |ui| {
+            ui.set_min_size(Vec2::new(width, height));
+            ui.set_max_size(Vec2::new(width, height));
+            let inner_w = (width - 26.0).max(160.0);
+            card()
+                .inner_margin(Margin::same(12))
+                .show(ui, |ui| {
+                    ui.set_width(inner_w);
+                    ui.set_height((height - 26.0).max(200.0));
+                    ui.horizontal(|ui| {
+                        ui.set_width(inner_w);
+                        ui.label(mono("NODE DETAIL", 8.6, col_accent()));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ghost_button(ui, "X", false).clicked() {
+                                action = InspectorAction::Close;
+                            }
+                        });
                     });
-                });
-                ui.add_space(4.0);
-                hairline(ui);
-                ui.add_space(6.0);
+                    ui.add_space(4.0);
+                    hairline(ui);
+                    ui.add_space(6.0);
 
-                ScrollArea::vertical()
-                    .id_salt("graph_inspector_scroll")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-                            chip(ui, &node.kind, graph_kind_color(&node.kind), true);
-                            if node.superseded {
-                                chip(ui, "superseded", col_gold(), false);
-                            }
-                        });
-                        ui.add_space(6.0);
-                        ui.label(
-                            egui::RichText::new(if node.label.trim().is_empty() {
-                                "(no text)"
-                            } else {
-                                node.label.as_str()
-                            })
-                            .font(mono_id(9.6))
-                            .color(col_text()),
-                        );
-                        ui.add_space(8.0);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
-                            if ghost_button(ui, "COPY ID", false).clicked() {
-                                action = InspectorAction::CopyId(node.id.clone());
-                            }
-                            if ghost_button(ui, "FOCUS", false).clicked() {
-                                action = InspectorAction::CenterNode(sel_idx);
-                            }
-                            if has_memory && ghost_button(ui, "OPEN", false).clicked() {
-                                action = InspectorAction::OpenMemory(node.id.clone());
-                            }
-                        });
-                        ui.add_space(8.0);
-                        hairline(ui);
-                        ui.add_space(6.0);
-
-                        kv_row(ui, "ID", &truncate(&node.id, 18));
-                        if let Some(app_id) = node.app_id.as_deref() {
-                            if !app_id.is_empty() {
-                                kv_row(ui, "App", app_id);
-                            }
-                        }
-                        if let Some(user_id) = node.user_id.as_deref() {
-                            if !user_id.is_empty() {
-                                kv_row(ui, "User", user_id);
-                            }
-                        }
-                        if let Some(proj) = node.project_id.as_deref() {
-                            if !proj.is_empty() {
-                                kv_row(ui, "Project", proj);
-                            }
-                        }
-                        if let Some(sess) = node.session_id.as_deref() {
-                            if !sess.is_empty() {
-                                kv_row(ui, "Session", &truncate(sess, 18));
-                            }
-                        }
-                        kv_row(ui, "Created", &fmt_date_time(node.created_at.as_deref()));
-                        kv_row(ui, "Updated", &fmt_relative(node.updated_at.as_deref()));
-                        kv_row(ui, "Links", &neighbors.len().to_string());
-
-                        if !node.files.is_empty() {
+                    ScrollArea::vertical()
+                        .id_salt("graph_inspector_scroll")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            ui.set_width(inner_w);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                                chip(ui, &node.kind, graph_kind_color(&node.kind), true);
+                                if node.superseded {
+                                    chip(ui, "superseded", col_gold(), false);
+                                }
+                            });
                             ui.add_space(6.0);
-                            ui.label(mono("FILES", 7.8, col_accent_dim()));
-                            ui.add_space(3.0);
-                            for f in node.files.iter().take(6) {
-                                ui.label(mono(truncate(f, 36), 8.2, col_dim()));
-                            }
-                        }
-
-                        ui.add_space(8.0);
-                        hairline(ui);
-                        ui.add_space(6.0);
-                        ui.label(mono(
-                            format!("CONNECTIONS  ({})", neighbors.len()),
-                            7.8,
-                            col_accent_dim(),
-                        ));
-                        ui.add_space(4.0);
-                        if neighbors.is_empty() {
-                            ui.label(mono("No linked nodes in this graph.", 8.4, col_dim()));
-                        } else {
-                            for nb in neighbors.iter().take(24) {
-                                let rel_col = relation_color(&nb.edge.relation, nb.edge.implicit);
-                                let conf = (nb.edge.confidence * 100.0).round().clamp(0.0, 100.0);
-                                let row_resp = Frame::new()
-                                    .fill(col_ink())
-                                    .stroke(Stroke::new(1.0, col_rule_soft()))
-                                    .corner_radius(CornerRadius::same(4))
-                                    .inner_margin(Margin::symmetric(8, 6))
-                                    .show(ui, |ui| {
-                                        ui.set_width((width - 46.0).max(160.0));
-                                        ui.horizontal(|ui| {
-                                            chip(ui, &nb.edge.relation, rel_col, false);
-                                            ui.with_layout(
-                                                Layout::right_to_left(Align::Center),
-                                                |ui| {
-                                                    ui.label(mono(
-                                                        format!("{conf:.0}%"),
-                                                        7.8,
-                                                        col_faint(),
-                                                    ));
-                                                },
-                                            );
-                                        });
-                                        ui.add_space(2.0);
-                                        let preview = if nb.node.label.trim().is_empty() {
-                                            truncate(&nb.node.id, 32)
-                                        } else {
-                                            truncate(&nb.node.label, 52)
-                                        };
-                                        ui.label(mono(preview, 8.4, col_text()));
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(if node.label.trim().is_empty() {
+                                        "(no text)"
+                                    } else {
+                                        node.label.as_str()
                                     })
-                                    .response;
-                                let click = ui.interact(
-                                    row_resp.rect,
-                                    ui.scope_id().with(("graph_nb", &nb.edge.id)),
-                                    Sense::click(),
-                                );
-                                if click.hovered() {
-                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                    ui.painter().rect_stroke(
-                                        row_resp.rect,
-                                        CornerRadius::same(4),
-                                        Stroke::new(1.0, tint(rel_col, 170)),
-                                        StrokeKind::Inside,
-                                    );
+                                    .font(mono_id(9.4))
+                                    .color(col_text()),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(8.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                                if ghost_button(ui, "COPY ID", false).clicked() {
+                                    action = InspectorAction::CopyId(node.id.clone());
                                 }
-                                if click.clicked() {
-                                    action = InspectorAction::SelectNode(nb.node.id.clone());
+                                if ghost_button(ui, "FOCUS", false).clicked() {
+                                    action = InspectorAction::CenterNode(sel_idx);
                                 }
-                                ui.add_space(4.0);
+                                if has_memory && ghost_button(ui, "OPEN", false).clicked() {
+                                    action = InspectorAction::OpenMemory(node.id.clone());
+                                }
+                            });
+                            ui.add_space(8.0);
+                            hairline(ui);
+                            ui.add_space(6.0);
+
+                            kv_row(ui, "ID", &truncate(&node.id, 18));
+                            if let Some(app_id) = node.app_id.as_deref() {
+                                if !app_id.is_empty() {
+                                    kv_row(ui, "App", app_id);
+                                }
                             }
-                        }
-                    });
-            });
-    });
+                            if let Some(user_id) = node.user_id.as_deref() {
+                                if !user_id.is_empty() {
+                                    kv_row(ui, "User", user_id);
+                                }
+                            }
+                            if let Some(proj) = node.project_id.as_deref() {
+                                if !proj.is_empty() {
+                                    kv_row(ui, "Project", proj);
+                                }
+                            }
+                            if let Some(sess) = node.session_id.as_deref() {
+                                if !sess.is_empty() {
+                                    kv_row(ui, "Session", &truncate(sess, 18));
+                                }
+                            }
+                            kv_row(ui, "Created", &fmt_date_time(node.created_at.as_deref()));
+                            kv_row(ui, "Updated", &fmt_relative(node.updated_at.as_deref()));
+                            kv_row(ui, "Links", &neighbors.len().to_string());
+
+                            if !node.files.is_empty() {
+                                ui.add_space(6.0);
+                                ui.label(mono("FILES", 7.8, col_accent_dim()));
+                                ui.add_space(3.0);
+                                for f in node.files.iter().take(6) {
+                                    ui.add(egui::Label::new(mono(truncate(f, 36), 8.2, col_dim())).wrap());
+                                }
+                            }
+
+                            ui.add_space(8.0);
+                            hairline(ui);
+                            ui.add_space(6.0);
+                            ui.label(mono(
+                                format!("CONNECTIONS  ({})", neighbors.len()),
+                                7.8,
+                                col_accent_dim(),
+                            ));
+                            ui.add_space(4.0);
+                            if neighbors.is_empty() {
+                                ui.label(mono("No linked nodes in this graph.", 8.4, col_dim()));
+                            } else {
+                                for nb in neighbors.iter().take(24) {
+                                    let rel_col = relation_color(&nb.edge.relation, nb.edge.implicit);
+                                    let conf = (nb.edge.confidence * 100.0).round().clamp(0.0, 100.0);
+                                    let row_w = (inner_w - 18.0).max(120.0);
+                                    let row_resp = Frame::new()
+                                        .fill(col_ink())
+                                        .stroke(Stroke::new(1.0, col_rule_soft()))
+                                        .corner_radius(CornerRadius::same(4))
+                                        .inner_margin(Margin::symmetric(8, 6))
+                                        .show(ui, |ui| {
+                                            ui.set_width(row_w);
+                                            ui.horizontal(|ui| {
+                                                chip(ui, &nb.edge.relation, rel_col, false);
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        ui.label(mono(
+                                                            format!("{conf:.0}%"),
+                                                            7.8,
+                                                            col_faint(),
+                                                        ));
+                                                    },
+                                                );
+                                            });
+                                            ui.add_space(2.0);
+                                            let preview = if nb.node.label.trim().is_empty() {
+                                                truncate(&nb.node.id, 32)
+                                            } else {
+                                                truncate(&nb.node.label, 84)
+                                            };
+                                            ui.add(egui::Label::new(mono(preview, 8.2, col_text())).wrap());
+                                        })
+                                        .response;
+                                    let click = ui.interact(
+                                        row_resp.rect,
+                                        ui.scope_id().with(("graph_nb", &nb.edge.id)),
+                                        Sense::click(),
+                                    );
+                                    if click.hovered() {
+                                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                        ui.painter().rect_stroke(
+                                            row_resp.rect,
+                                            CornerRadius::same(4),
+                                            Stroke::new(1.0, tint(rel_col, 190)),
+                                            StrokeKind::Inside,
+                                        );
+                                    }
+                                    if click.clicked() {
+                                        action = InspectorAction::SelectNode(nb.node.id.clone());
+                                    }
+                                    ui.add_space(4.0);
+                                }
+                            }
+                        });
+                });
+        },
+    );
 
     action
 }

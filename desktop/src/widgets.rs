@@ -258,9 +258,22 @@ pub fn entities_header(ui: &mut Ui) {
 pub fn entity_row(ui: &mut Ui, e: &Entity, max_count: u64) -> Response {
     let w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 42.0), Sense::click());
-    let p = ui.painter_at(rect);
+    let hover_t = anim_bool(ui.ctx(), resp.id.with("hover"), resp.hovered(), 0.13);
     if resp.hovered() {
-        p.rect_filled(rect, CornerRadius::same(3), col_card());
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let p = ui.painter_at(rect);
+    if hover_t > 0.01 {
+        p.rect_filled(rect, CornerRadius::same(4), tint(col_card(), (255.0 * hover_t) as u8));
+        let bar_h = (rect.height() - 14.0) * ease_out_cubic(hover_t);
+        p.rect_filled(
+            egui::Rect::from_min_size(
+                egui::pos2(rect.left(), rect.center().y - bar_h * 0.5),
+                Vec2::new(2.5, bar_h),
+            ),
+            CornerRadius::same(1),
+            tint(col_accent(), (220.0 * hover_t) as u8),
+        );
     }
     p.hline(
         rect.x_range(),
@@ -329,19 +342,25 @@ pub fn entity_row(ui: &mut Ui, e: &Entity, max_count: u64) -> Response {
 pub fn memory_row(ui: &mut Ui, m: &Memory, selected: bool) -> Response {
     let w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 56.0), Sense::click());
+    let hover_t = anim_bool(ui.ctx(), resp.id.with("hover"), resp.hovered(), 0.13);
+    let sel_t = anim_bool(ui.ctx(), resp.id.with("sel"), selected, 0.18);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     let p = ui.painter_at(rect);
-    if selected {
-        p.rect_filled(rect, CornerRadius::same(4), col_card_hi());
+    let bg_t = hover_t.max(sel_t);
+    if bg_t > 0.01 {
+        let bg = lerp_color(col_card(), col_card_hi(), sel_t);
+        p.rect_filled(rect, CornerRadius::same(4), tint(bg, (255.0 * bg_t) as u8));
+        let bar_h = (rect.height() - 12.0) * ease_out_cubic(bg_t);
         p.rect_filled(
             egui::Rect::from_min_size(
-                rect.left_top() + Vec2::new(0.0, 6.0),
-                Vec2::new(2.0, rect.height() - 12.0),
+                egui::pos2(rect.left(), rect.center().y - bar_h * 0.5),
+                Vec2::new(if selected { 3.0 } else { 2.0 }, bar_h),
             ),
             CornerRadius::same(1),
-            col_accent(),
+            tint(col_accent(), (255.0 * bg_t) as u8),
         );
-    } else if resp.hovered() {
-        p.rect_filled(rect, CornerRadius::same(4), col_card());
     }
     p.hline(
         rect.x_range(),
@@ -422,9 +441,22 @@ pub fn memory_row(ui: &mut Ui, m: &Memory, selected: bool) -> Response {
 pub fn overview_memory_row(ui: &mut Ui, idx: usize, m: &Memory) -> Response {
     let w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 38.0), Sense::click());
-    let p = ui.painter_at(rect);
+    let hover_t = anim_bool(ui.ctx(), resp.id.with("hover"), resp.hovered(), 0.13);
     if resp.hovered() {
-        p.rect_filled(rect, CornerRadius::same(3), col_card());
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let p = ui.painter_at(rect);
+    if hover_t > 0.01 {
+        p.rect_filled(rect, CornerRadius::same(4), tint(col_card(), (255.0 * hover_t) as u8));
+        let bar_h = (rect.height() - 14.0) * ease_out_cubic(hover_t);
+        p.rect_filled(
+            egui::Rect::from_min_size(
+                egui::pos2(rect.left(), rect.center().y - bar_h * 0.5),
+                Vec2::new(2.0, bar_h),
+            ),
+            CornerRadius::same(1),
+            tint(col_accent(), (220.0 * hover_t) as u8),
+        );
     }
     p.hline(
         rect.x_range(),
@@ -433,17 +465,17 @@ pub fn overview_memory_row(ui: &mut Ui, idx: usize, m: &Memory) -> Response {
     );
     let y = rect.center().y;
     p.text(
-        egui::pos2(rect.left() + 4.0, y),
+        egui::pos2(rect.left() + 4.0 + hover_t * 2.5, y),
         Align2::LEFT_CENTER,
         format!("{:02}", idx + 1),
         mono_id(8.6),
-        col_faint(),
+        lerp_color(col_faint(), col_accent_dim(), hover_t),
     );
     let time = parse_iso(m.created_at.as_deref())
         .map(|d| d.format("%H:%M").to_string())
         .unwrap_or_else(|| "-".into());
     p.text(
-        egui::pos2(rect.left() + 32.0, y),
+        egui::pos2(rect.left() + 32.0 + hover_t * 2.5, y),
         Align2::LEFT_CENTER,
         time,
         mono_id(10.4),
@@ -452,19 +484,15 @@ pub fn overview_memory_row(ui: &mut Ui, idx: usize, m: &Memory) -> Response {
     let kind = meta_str(m, "kind")
         .or_else(|| meta_str(m, "type"))
         .unwrap_or("record");
-    p.circle_filled(egui::pos2(rect.left() + 78.0, y), 2.4, kind_color(kind));
-    let tx = rect.left() + 90.0;
+    p.circle_filled(egui::pos2(rect.left() + 78.0 + hover_t * 2.5, y), 2.4 + hover_t * 0.6, kind_color(kind));
+    let tx = rect.left() + 90.0 + hover_t * 3.0;
     let tw = (rect.right() - 12.0 - tx).max(80.0);
     p.text(
         egui::pos2(tx, y),
         Align2::LEFT_CENTER,
         truncate(&m.memory, fit_chars(tw, 11.8)),
         disp(11.8, col_text()),
-        if resp.hovered() {
-            col_text()
-        } else {
-            col_dim()
-        },
+        lerp_color(col_dim(), col_text(), hover_t),
     );
     resp
 }

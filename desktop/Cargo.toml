@@ -1,6 +1,6 @@
 [package]
 name = "mem0-monitor"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2021"
 description = "Lightweight native desktop monitor for a self-hosted Mem0 gateway and InstaBox VPS"
 license = "MIT"

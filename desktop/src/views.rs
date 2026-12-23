@@ -212,6 +212,9 @@ pub fn ghost_button(ui: &mut Ui, label: &str, active: bool) -> Response {
     let size = Vec2::new(galley.size().x + 20.0, 28.0);
     let enabled = ui.is_enabled();
     let (rect, resp) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     let p = ui.painter_at(rect);
     let hover_t = anim_bool(ui.ctx(), resp.id.with("hover"), enabled && resp.hovered(), 0.13);
     let active_t = anim_bool(ui.ctx(), resp.id.with("active"), active, 0.18);
