@@ -294,6 +294,15 @@ SCHEMA_TABLES = (
         PRIMARY KEY (user_id, app_id, bucket)
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS {p}memory_validity (
+        memory_id TEXT PRIMARY KEY,
+        valid_from TEXT,
+        valid_until TEXT,
+        superseded_by TEXT,
+        updated_at TEXT NOT NULL
+    )
+    """,
 )
 
 # Index names are intentionally unqualified: Postgres rejects
@@ -305,6 +314,7 @@ INDEX_STATEMENTS = (
     "CREATE INDEX IF NOT EXISTS idx_chunks_doc ON {p}document_chunks (doc_id, chunk_index)",
     "CREATE INDEX IF NOT EXISTS idx_documents_scope ON {p}documents (user_id, app_id)",
     "CREATE INDEX IF NOT EXISTS idx_audit_created ON {p}audit_log (created_at)",
+    "CREATE INDEX IF NOT EXISTS idx_validity_until ON {p}memory_validity (valid_until)",
 )
 
 

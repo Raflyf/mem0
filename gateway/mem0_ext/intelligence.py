@@ -817,10 +817,88 @@ class RelationService:
             "UPDATE {p}review_queue SET status = ?, decided_at = ? WHERE relation_id = ?",
             (review_status, decided_at, relation_id),
         )
-        audit(self.store, actor, f"relation_{status}", relation_id, {"relation": rel.get("relation")})
+        # Bi-temporal interval update: closing dst_id on confirmed updates/duplicate
+        # and reopening cleanly on decline/undo keeps as_of queries exact.
+        rel_type = str(rel.get("relation") or "")
+        src_id = str(rel.get("src_id") or "")
+        dst_id = str(rel.get("dst_id") or "")
+        if rel_type in _HIDDEN_RELATIONS and dst_id:
+            if status == "confirmed":
+                self.close_validity(dst_id, superseded_by=src_id or None, closed_at=decided_at)
+                if src_id:
+                    self.ensure_valid_from(src_id, valid_from=decided_at)
+            else:
+                self.reopen_validity(dst_id)
+        audit(self.store, actor, f"relation_{status}", relation_id, {"relation": rel_type})
         rel["status"] = status
         rel["decided_at"] = decided_at
         return rel
+
+    def ensure_valid_from(self, memory_id: str, valid_from: Optional[str] = None) -> None:
+        if not memory_id:
+            return
+        now = now_iso()
+        self.store.execute(
+            "INSERT INTO {p}memory_validity (memory_id, valid_from, valid_until, superseded_by, updated_at) "
+            "VALUES (?, ?, NULL, NULL, ?) ON CONFLICT(memory_id) DO NOTHING",
+            (memory_id, valid_from or now, now),
+        )
+
+    def close_validity(
+        self,
+        memory_id: str,
+        *,
+        superseded_by: Optional[str] = None,
+        closed_at: Optional[str] = None,
+    ) -> None:
+        if not memory_id:
+            return
+        ts = closed_at or now_iso()
+        self.store.execute(
+            "INSERT INTO {p}memory_validity (memory_id, valid_from, valid_until, superseded_by, updated_at) "
+            "VALUES (?, NULL, ?, ?, ?) ON CONFLICT(memory_id) DO UPDATE SET "
+            "valid_until = excluded.valid_until, superseded_by = excluded.superseded_by, updated_at = excluded.updated_at",
+            (memory_id, ts, superseded_by, ts),
+        )
+
+    def reopen_validity(self, memory_id: str) -> None:
+        if not memory_id:
+            return
+        self.store.execute(
+            "UPDATE {p}memory_validity SET valid_until = NULL, superseded_by = NULL, updated_at = ? "
+            "WHERE memory_id = ?",
+            (now_iso(), memory_id),
+        )
+
+    def get_validity(self, memory_id: str, fallback_created_at: Optional[str] = None) -> Dict[str, Any]:
+        row = self.store.query_one(
+            "SELECT memory_id, valid_from, valid_until, superseded_by, updated_at "
+            "FROM {p}memory_validity WHERE memory_id = ?",
+            (memory_id,),
+        )
+        if row:
+            return {
+                "memory_id": memory_id,
+                "valid_from": row.get("valid_from") or fallback_created_at,
+                "valid_until": row.get("valid_until"),
+                "superseded_by": row.get("superseded_by"),
+                "is_current": not bool(row.get("valid_until")),
+                "updated_at": row.get("updated_at"),
+            }
+        return {
+            "memory_id": memory_id,
+            "valid_from": fallback_created_at,
+            "valid_until": None,
+            "superseded_by": None,
+            "is_current": True,
+            "updated_at": None,
+        }
+
+    def validity_map(self) -> Dict[str, Dict[str, Any]]:
+        rows = self.store.query(
+            "SELECT memory_id, valid_from, valid_until, superseded_by, updated_at FROM {p}memory_validity"
+        )
+        return {str(r["memory_id"]): r for r in rows if r.get("memory_id")}
 
     def list_review(self, *, status: str = "pending", kind: Optional[str] = None, limit: int = 100, offset: int = 0) -> Dict[str, Any]:
         limit = max(1, min(500, int(limit or 100)))
@@ -884,10 +962,13 @@ class RelationService:
                         new_text=str(payload.get("new_text") or ""),
                     )
                 if rel is not None:
+                    ts_now = now_iso()
                     self.store.execute(
                         "UPDATE {p}relations SET status = 'confirmed', decided_at = ? WHERE id = ?",
-                        (now_iso(), rel.get("id")),
+                        (ts_now, rel.get("id")),
                     )
+                    self.close_validity(older, superseded_by=newer, closed_at=ts_now)
+                    self.ensure_valid_from(newer, valid_from=ts_now)
                     rel["status"] = "confirmed"
                 status = {"approve": "approved", "decline": "declined", "undo": "pending"}[action]
                 decided_at = None if status == "pending" else now_iso()
@@ -1268,3 +1349,386 @@ class DreamingWorker:
                 "last_stats": dict(self.last_stats),
                 "max_reviews_per_cycle": config.DREAMING_MAX_REVIEWS,
             }
+
+
+# ---------------------------------------------------------------------------
+# v1.1 zero-LLM-cost intelligence:
+#   - CoreMemoryService (Letta-style editable core memory blocks)
+#   - lexical_hybrid_fuse (Hindsight-style BM25-weighted exact-token RRF)
+#   - reflect_memories (Hindsight-style deterministic observation clustering)
+#   - is_valid_at (Graphiti-style lightweight bi-temporal filter)
+# ---------------------------------------------------------------------------
+
+_BLOCK_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,31}$")
+_EXACT_TOKEN_RE = re.compile(r"[A-Za-z0-9_./:-]{2,}")
+_STOPWORDS_HYBRID = {
+    "the", "and", "for", "with", "from", "this", "that", "have", "what", "how",
+    "are", "was", "were", "can", "will", "not", "but", "into", "about", "does",
+    "yang", "untuk", "dengan", "dari", "pada", "atau", "juga", "bisa", "akan",
+    "sudah", "belum", "tidak", "kalau", "bagaimana", "cara", "apakah", "sekarang",
+}
+_REFLECT_KINDS = {"error_resolution", "project_learning", "decision", "verification", "implementation"}
+
+
+class CoreMemoryService:
+    """Bounded, self-editable core memory blocks stored in context_entries."""
+
+    def __init__(self, store: ExtensionStore, max_total_chars: Optional[int] = None):
+        self.store = store
+        self.max_total_chars = int(max_total_chars or config.CORE_MEMORY_MAX_CHARS)
+
+    @staticmethod
+    def _validate_block(block: str) -> str:
+        name = str(block or "").strip().lower()
+        if not _BLOCK_NAME_RE.match(name):
+            raise ValueError("block name must match [a-z0-9][a-z0-9_-]{1,31}")
+        return name
+
+    @staticmethod
+    def _key(user_id: str, app_id: Optional[str], block: str) -> str:
+        u = quote(user_id, safe="")
+        a = quote(app_id or "*", safe="")
+        return f"core:{u}:{a}:{block}"
+
+    def list_blocks(self, user_id: str, app_id: Optional[str] = None) -> Dict[str, Any]:
+        u = str(user_id or "").strip()
+        a = str(app_id or "").strip() or None
+        rows = self.store.query(
+            "SELECT scope_key, user_id, app_id, text, updated_at FROM {p}context_entries "
+            "WHERE kind = 'core' AND user_id = ? ORDER BY scope_key",
+            (u,),
+        )
+        blocks: List[Dict[str, Any]] = []
+        total_chars = 0
+        for row in rows:
+            row_app = row.get("app_id")
+            if a and row_app and row_app != a:
+                continue
+            if not a and row_app:
+                continue
+            parts = str(row.get("scope_key") or "").split(":")
+            block = parts[-1] if parts else "default"
+            text = str(row.get("text") or "")
+            total_chars += len(text)
+            blocks.append(
+                {
+                    "block": block,
+                    "user_id": u,
+                    "app_id": row_app,
+                    "text": text,
+                    "chars": len(text),
+                    "updated_at": row.get("updated_at"),
+                }
+            )
+        return {
+            "blocks": blocks,
+            "total_chars": total_chars,
+            "max_total_chars": self.max_total_chars,
+        }
+
+    def get_block(self, user_id: str, block: str, app_id: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        b = self._validate_block(block)
+        u = str(user_id or "").strip()
+        a = str(app_id or "").strip() or None
+        row = self.store.query_one(
+            "SELECT scope_key, user_id, app_id, text, updated_at FROM {p}context_entries "
+            "WHERE scope_key = ?",
+            (self._key(u, a, b),),
+        )
+        if not row:
+            return None
+        text = str(row.get("text") or "")
+        return {
+            "block": b,
+            "user_id": u,
+            "app_id": row.get("app_id"),
+            "text": text,
+            "chars": len(text),
+            "updated_at": row.get("updated_at"),
+        }
+
+    def set_block(
+        self,
+        user_id: str,
+        block: str,
+        text: str,
+        *,
+        app_id: Optional[str] = None,
+        actor: str = "core_memory",
+    ) -> Dict[str, Any]:
+        b = self._validate_block(block)
+        u = str(user_id or "").strip()
+        if not u:
+            raise ValueError("user_id is required")
+        a = str(app_id or "").strip() or None
+        if not isinstance(text, str):
+            raise ValueError("text must be a string")
+        value = text.strip()
+        if not value:
+            raise ValueError("text must be non-empty")
+        existing = self.list_blocks(u, app_id=a)["blocks"]
+        other_chars = sum(int(item["chars"]) for item in existing if item["block"] != b)
+        if other_chars + len(value) > self.max_total_chars:
+            raise ValueError(
+                f"core memory budget exceeded ({other_chars + len(value)} > {self.max_total_chars} chars)"
+            )
+        key = self._key(u, a, b)
+        now = now_iso()
+        self.store.execute(
+            "INSERT INTO {p}context_entries (scope_key, kind, user_id, app_id, text, updated_at) "
+            "VALUES (?, 'core', ?, ?, ?, ?) ON CONFLICT(scope_key) DO UPDATE SET "
+            "text = excluded.text, updated_at = excluded.updated_at",
+            (key, u, a, value, now),
+        )
+        audit(self.store, actor, "core_memory_set", key, {"block": b, "chars": len(value)})
+        return {"block": b, "user_id": u, "app_id": a, "text": value, "chars": len(value), "updated_at": now}
+
+    def delete_block(
+        self,
+        user_id: str,
+        block: str,
+        *,
+        app_id: Optional[str] = None,
+        actor: str = "core_memory",
+    ) -> bool:
+        b = self._validate_block(block)
+        u = str(user_id or "").strip()
+        a = str(app_id or "").strip() or None
+        key = self._key(u, a, b)
+        changed = self.store.execute("DELETE FROM {p}context_entries WHERE scope_key = ?", (key,))
+        if changed > 0:
+            audit(self.store, actor, "core_memory_delete", key, {"block": b})
+        return changed > 0
+
+
+def is_valid_at(
+    item: Dict[str, Any],
+    as_of: Optional[datetime],
+    validity_by_id: Dict[str, Dict[str, Any]],
+) -> bool:
+    """Return True when ``item`` is valid at ``as_of`` (bi-temporal check)."""
+    if as_of is None:
+        return True
+    mid = str(item.get("id") or "")
+    vrow = validity_by_id.get(mid) or {}
+    vfrom = parse_dt(vrow.get("valid_from") or item.get("created_at"))
+    vuntil = parse_dt(vrow.get("valid_until"))
+    if vfrom is not None and vfrom > as_of:
+        return False
+    if vuntil is not None and vuntil <= as_of:
+        return False
+    return True
+
+
+def _query_lex_terms(query: str) -> List[str]:
+    terms: List[str] = []
+    seen: Set[str] = set()
+    for match in _EXACT_TOKEN_RE.finditer(str(query or "")):
+        raw = match.group(0).strip(".,;:!?()[]{}\"'`")
+        if len(raw) < 2:
+            continue
+        low = raw.lower()
+        if low in _STOPWORDS_HYBRID or low in seen:
+            continue
+        seen.add(low)
+        terms.append(low)
+    return terms[:16]
+
+
+def _is_technical_term(term: str) -> bool:
+    return any(ch in term for ch in ("_", "/", ".", "-", ":")) or any(ch.isdigit() for ch in term)
+
+
+def lexical_hybrid_fuse(
+    vector_results: List[Dict[str, Any]],
+    corpus: Sequence[Dict[str, Any]],
+    query: str,
+    *,
+    overfetch: int = 25,
+    lexical_weight: float = 0.9,
+) -> Tuple[List[Dict[str, Any]], int]:
+    """Fuse vector hits with BM25-weighted exact-token matches via RRF.
+
+    Zero LLM calls and preserves original vector ``score`` values so upstream
+    thresholds stay meaningful while promoting exact symbol/error-code hits.
+    Returns ``(fused_results, lexical_added_count)``.
+    """
+    terms = _query_lex_terms(query)
+    if not terms or not corpus or lexical_weight <= 0.0:
+        return list(vector_results), 0
+
+    n_docs = len(corpus)
+    doc_texts: List[Tuple[str, Dict[str, Any], str]] = []
+    df: Counter = Counter()
+    total_len = 0
+    for item in corpus:
+        mid = str(item.get("id") or "")
+        if not mid:
+            continue
+        text = _memory_text(item).lower()
+        if not text:
+            continue
+        total_len += len(text)
+        doc_texts.append((mid, item, text))
+        for term in terms:
+            if term in text:
+                df[term] += 1
+    if not doc_texts:
+        return list(vector_results), 0
+
+    avg_len = max(1.0, total_len / len(doc_texts))
+    lex_scored: List[Tuple[float, str, Dict[str, Any], int]] = []
+    for mid, item, text in doc_texts:
+        score = 0.0
+        matched = 0
+        dl_norm = 0.5 + 0.5 * (len(text) / avg_len)
+        for term in terms:
+            if term not in text:
+                continue
+            matched += 1
+            tf = min(5, text.count(term))
+            idf = math.log(1.0 + (n_docs - df[term] + 0.5) / (df[term] + 0.5))
+            boost = 1.6 if _is_technical_term(term) else 1.0
+            score += idf * boost * (tf * 2.2) / (tf + 1.2 * dl_norm)
+        if matched > 0 and score > 0.0:
+            # Prefer docs matching multiple distinct query terms.
+            coverage = matched / len(terms)
+            lex_scored.append((score * (0.65 + 0.7 * coverage), mid, item, matched))
+    lex_scored.sort(key=lambda x: x[0], reverse=True)
+    lex_top = lex_scored[: max(10, overfetch)]
+    if not lex_top:
+        return list(vector_results), 0
+
+    vec_rank: Dict[str, int] = {}
+    items_by_id: Dict[str, Dict[str, Any]] = {}
+    for rank, item in enumerate(vector_results):
+        mid = str(item.get("id") or "")
+        if not mid or mid in vec_rank:
+            continue
+        vec_rank[mid] = rank
+        items_by_id[mid] = dict(item)
+
+    lex_rank: Dict[str, int] = {}
+    lex_meta: Dict[str, Tuple[float, int, bool]] = {}
+    added = 0
+    for rank, (lscore, mid, item, matched) in enumerate(lex_top):
+        lex_rank[mid] = rank
+        text_low = _memory_text(item).lower()
+        has_tech_match = any(_is_technical_term(t) and t in text_low for t in terms)
+        lex_meta[mid] = (lscore, matched, has_tech_match)
+        if mid not in items_by_id:
+            clone = dict(item)
+            # Assign conservative synthetic score only when missing from vector results
+            # so downstream sorting uses RRF cleanly without masking true vector highs.
+            clone.setdefault("score", round(min(0.74, 0.50 + 0.04 * matched), 6))
+            items_by_id[mid] = clone
+            added += 1
+
+    fused: List[Tuple[float, float, Dict[str, Any]]] = []
+    for mid, item in items_by_id.items():
+        rrf = 0.0
+        if mid in vec_rank:
+            rrf += 1.0 / (60.0 + vec_rank[mid] + 1)
+        if mid in lex_rank:
+            w = lexical_weight
+            if lex_meta[mid][2]:
+                # Exact symbol / path / error-code hits deserve to outrank
+                # semantic-only hits that contain none of the requested identifiers.
+                w += 0.30
+            rrf += w / (60.0 + lex_rank[mid] + 1)
+        vscore = float(item.get("score") or 0.0)
+        item["_rrf_score"] = round(rrf, 6)
+        if mid in lex_meta:
+            item["_lex_hits"] = lex_meta[mid][1]
+        fused.append((rrf, vscore, item))
+
+    fused.sort(key=lambda t: (t[0], t[1]), reverse=True)
+    return [t[2] for t in fused], added
+
+
+def reflect_memories(
+    items: Sequence[Dict[str, Any]],
+    *,
+    user_id: Optional[str] = None,
+    app_id: Optional[str] = None,
+    min_cluster: int = 2,
+    similarity: float = 0.42,
+    limit: int = 12,
+    hidden_ids: Optional[Set[str]] = None,
+) -> Dict[str, Any]:
+    """Deterministically cluster recurring learnings/errors into mental-model rules.
+
+    Zero LLM calls: uses token Jaccard clustering inside (user_id, app_id).
+    """
+    hidden = hidden_ids or set()
+    min_cluster = max(2, min(10, int(min_cluster or 2)))
+    limit = max(1, min(50, int(limit or 12)))
+    threshold = max(0.25, min(0.95, float(similarity or 0.42)))
+
+    scoped: List[Dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        mid = str(item.get("id") or "")
+        if not mid or mid in hidden:
+            continue
+        if user_id and _memory_scope(item, "user_id") != user_id:
+            continue
+        if app_id and _memory_scope(item, "app_id") != app_id:
+            continue
+        md = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
+        kind = str(md.get("kind") or md.get("type") or "record")
+        if kind not in _REFLECT_KINDS:
+            continue
+        text = _memory_text(item)
+        if len(text) < 28:
+            continue
+        scoped.append(item)
+
+    # Greedy single-pass clustering ordered newest-first for crisp representative rules.
+    scoped.sort(key=lambda x: str(x.get("updated_at") or x.get("created_at") or ""), reverse=True)
+    clusters: List[List[Tuple[Dict[str, Any], Set[str]]]] = []
+    for item in scoped[:1200]:
+        toks = {t for t in _token_set(_memory_text(item)) if t not in _STOPWORDS_HYBRID}
+        if len(toks) < 3:
+            continue
+        placed = False
+        for cluster in clusters:
+            rep_toks = cluster[0][1]
+            inter = len(toks & rep_toks)
+            union = len(toks | rep_toks)
+            if union and (inter / union) >= threshold:
+                cluster.append((item, toks))
+                placed = True
+                break
+        if not placed:
+            clusters.append([(item, toks)])
+
+    observations: List[Dict[str, Any]] = []
+    for cluster in clusters:
+        if len(cluster) < min_cluster:
+            continue
+        rep_item = cluster[0][0]
+        rep_md = rep_item.get("metadata") if isinstance(rep_item.get("metadata"), dict) else {}
+        term_counts: Counter = Counter()
+        for _, toks in cluster:
+            term_counts.update(toks)
+        shared_terms = [t for t, c in term_counts.most_common(6) if c >= min(2, len(cluster))]
+        observations.append(
+            {
+                "kind": str(rep_md.get("kind") or rep_md.get("type") or "project_learning"),
+                "app_id": _memory_scope(rep_item, "app_id") or None,
+                "frequency": len(cluster),
+                "confidence": round(min(0.98, 0.50 + 0.10 * len(cluster)), 2),
+                "rule": _clip(_memory_text(rep_item), 240),
+                "keywords": shared_terms,
+                "memory_ids": [str(it.get("id")) for it, _ in cluster[:12]],
+            }
+        )
+    observations.sort(key=lambda o: (o["frequency"], o["confidence"]), reverse=True)
+    return {
+        "considered": len(scoped),
+        "clusters_total": len(clusters),
+        "observations": observations[:limit],
+        "llm_calls": 0,
+    }

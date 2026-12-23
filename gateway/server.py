@@ -51,11 +51,15 @@ from mem0_ext.documents import DocumentError, DocumentService  # noqa: E402
 from mem0_ext.graph import build_graph  # noqa: E402
 from mem0_ext.intelligence import (  # noqa: E402
     ContextService,
+    CoreMemoryService,
     DreamingWorker,
     RelationService,
     audit,
     build_profile,
+    is_valid_at,
+    lexical_hybrid_fuse,
     list_audit,
+    reflect_memories,
     shingle_jaccard,
 )
 from mem0_ext.security import KeyService, has_scope, master_principal  # noqa: E402
@@ -77,6 +81,10 @@ FEATURES = [
     "profile",
     "context",
     "search_enrichment",
+    "hybrid_memory_search",
+    "bi_temporal",
+    "core_memory",
+    "reflect",
     "semantic_forget",
     "relations",
     "review_queue",
@@ -107,6 +115,7 @@ _ext_store = ExtensionStore(DB_DSN)
 _embedder = EmbedderClient()
 _documents = DocumentService(_ext_store, _embedder)
 _context = ContextService(_ext_store)
+_core_memory = CoreMemoryService(_ext_store)
 _relations = RelationService(_ext_store)
 _keys = KeyService(_ext_store, API_TOKEN)
 _dreaming: Optional[DreamingWorker] = None
@@ -1407,7 +1416,13 @@ def _apply_search_postprocessing(
                         "recency_multiplier": round(mult, 6),
                     }
                     item["score_details"] = details
-    filtered.sort(key=lambda m: (_as_number(m.get("score")) or 0.0), reverse=True)
+    if any(m.get("_rrf_score") is not None for m in filtered):
+        filtered.sort(
+            key=lambda m: (float(m.get("_rrf_score") or 0.0), _as_number(m.get("score")) or 0.0),
+            reverse=True,
+        )
+    else:
+        filtered.sort(key=lambda m: (_as_number(m.get("score")) or 0.0), reverse=True)
 
     duplicates_removed = 0
     if dedupe:
@@ -1571,7 +1586,50 @@ def _search_memories_core(
     results = [merged[mid] for mid in order]
     if original_filters:
         results = [m for m in results if _matches(_flatten_memory(m), original_filters)]
-    results.sort(key=lambda m: (_as_number(m.get("score")) or 0.0), reverse=True)
+
+    # Optional bi-temporal point-in-time query (Graphiti-style).
+    as_of_raw = body.get("as_of")
+    as_of_dt = None
+    if as_of_raw:
+        raw_s = str(as_of_raw).strip()
+        if raw_s.endswith("Z"):
+            raw_s = raw_s[:-1] + "+00:00"
+        try:
+            as_of_dt = datetime.fromisoformat(raw_s)
+            if as_of_dt.tzinfo is None:
+                as_of_dt = as_of_dt.replace(tzinfo=timezone.utc)
+        except ValueError:
+            raise HTTPException(status_code=400, detail="as_of must be an ISO-8601 timestamp or date")
+    vmap = _relations.validity_map() if (as_of_dt is not None or explain or include.get("temporal")) else {}
+
+    # Hybrid BM25/exact-token RRF fusion on public.memories (Hindsight-style, 0 LLM calls).
+    use_hybrid = body.get("hybrid_lexical", ext_config.HYBRID_MEMORY_SEARCH)
+    use_hybrid = bool(use_hybrid) if isinstance(use_hybrid, bool) else ext_config.HYBRID_MEMORY_SEARCH
+    lexical_added = 0
+    if use_hybrid:
+        if all_items_cache is None:
+            all_items_cache = _read_all_memories()
+        scoped_corpus = (
+            [m for m in all_items_cache if _matches(_flatten_memory(m), original_filters)]
+            if original_filters
+            else list(all_items_cache)
+        )
+        if as_of_dt is not None:
+            scoped_corpus = [m for m in scoped_corpus if is_valid_at(m, as_of_dt, vmap)]
+        results, lexical_added = lexical_hybrid_fuse(
+            results,
+            scoped_corpus,
+            query,
+            overfetch=overfetch,
+            lexical_weight=ext_config.HYBRID_LEXICAL_WEIGHT,
+        )
+    else:
+        results.sort(key=lambda m: (_as_number(m.get("score")) or 0.0), reverse=True)
+
+    if as_of_dt is not None:
+        results = [m for m in results if is_valid_at(m, as_of_dt, vmap)]
+        include = {**include, "forgotten": True}
+
     processed = _apply_search_postprocessing(
         results,
         top_k=top_k,
@@ -1579,6 +1637,26 @@ def _search_memories_core(
         body=body,
         include=include,
     )
+    # Strip internal RRF helper fields unless explain=True; attach temporal only when requested.
+    for item in processed.get("results") or []:
+        rrf_val = item.pop("_rrf_score", None)
+        lex_hits = item.pop("_lex_hits", None)
+        if explain and (rrf_val is not None or lex_hits is not None):
+            details = dict(item.get("score_details") or {}) if isinstance(item.get("score_details"), dict) else {}
+            details["hybrid"] = {"rrf_score": rrf_val, "lexical_hits": lex_hits or 0}
+            item["score_details"] = details
+        if explain or include.get("temporal"):
+            mid = str(item.get("id") or "")
+            vrow = vmap.get(mid) or {}
+            item["temporal"] = {
+                "valid_from": vrow.get("valid_from") or item.get("created_at"),
+                "valid_until": vrow.get("valid_until"),
+                "superseded_by": vrow.get("superseded_by"),
+                "is_current": not bool(vrow.get("valid_until")),
+            }
+    if explain:
+        processed["lexical_added"] = lexical_added
+        processed["hybrid_memory_search"] = use_hybrid
     if errors:
         processed["warnings"] = [
             f"{len(errors)} search clause(s) failed upstream and were skipped"
@@ -3132,6 +3210,130 @@ def dreaming_run(body: Dict[str, Any], request: Request):
             _profile_cache.clear()
     audit(_ext_store, principal.get("id") or "master", "dreaming_run", "manual", {"dry_run": dry_run})
     return stats
+
+
+@app.get("/v1/memories/{memory_id}/validity/", dependencies=[Depends(verify_auth)])
+@app.get("/v1/memories/{memory_id}/validity", dependencies=[Depends(verify_auth)])
+def memory_validity(memory_id: str, request: Request):
+    principal = _principal(request)
+    _enforce_scope(principal, "read")
+    safe_id = _validate_path_id(memory_id, "memory_id")
+    mem = _accessible_memory(safe_id, principal)
+    return _relations.get_validity(safe_id, fallback_created_at=mem.get("created_at"))
+
+
+@app.get("/v1/core/", dependencies=[Depends(verify_auth)])
+@app.get("/v1/core", dependencies=[Depends(verify_auth)])
+def core_memory_list(
+    request: Request,
+    user_id: Optional[str] = Query(None),
+    app_id: Optional[str] = Query(None),
+):
+    principal = _principal(request)
+    _enforce_scope(principal, "read")
+    eff_user, eff_app = _doc_scope(principal, user_id=user_id, app_id=app_id)
+    if not eff_user:
+        eff_user = ext_config.DEFAULT_USER_ID
+    return _core_memory.list_blocks(eff_user, app_id=eff_app)
+
+
+@app.get("/v1/core/{block}/", dependencies=[Depends(verify_auth)])
+@app.get("/v1/core/{block}", dependencies=[Depends(verify_auth)])
+def core_memory_get(
+    block: str,
+    request: Request,
+    user_id: Optional[str] = Query(None),
+    app_id: Optional[str] = Query(None),
+):
+    principal = _principal(request)
+    _enforce_scope(principal, "read")
+    eff_user, eff_app = _doc_scope(principal, user_id=user_id, app_id=app_id)
+    if not eff_user:
+        eff_user = ext_config.DEFAULT_USER_ID
+    try:
+        item = _core_memory.get_block(eff_user, block, app_id=eff_app)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if not item:
+        raise HTTPException(status_code=404, detail="Core memory block not found")
+    return item
+
+
+@app.put("/v1/core/{block}/", dependencies=[Depends(verify_auth)])
+@app.put("/v1/core/{block}", dependencies=[Depends(verify_auth)])
+def core_memory_put(block: str, body: Dict[str, Any], request: Request):
+    principal = _principal(request)
+    _enforce_scope(principal, "write")
+    eff_user, eff_app = _doc_scope(
+        principal,
+        user_id=body.get("user_id") if isinstance(body, dict) else None,
+        app_id=body.get("app_id") if isinstance(body, dict) else None,
+    )
+    if not eff_user:
+        eff_user = ext_config.DEFAULT_USER_ID
+    try:
+        return _core_memory.set_block(
+            eff_user,
+            block,
+            body.get("text") if isinstance(body, dict) else "",
+            app_id=eff_app,
+            actor=str(principal.get("id") or "master"),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.delete("/v1/core/{block}/", dependencies=[Depends(verify_auth)])
+@app.delete("/v1/core/{block}", dependencies=[Depends(verify_auth)])
+def core_memory_delete(
+    block: str,
+    request: Request,
+    user_id: Optional[str] = Query(None),
+    app_id: Optional[str] = Query(None),
+):
+    principal = _principal(request)
+    _enforce_scope(principal, "delete")
+    eff_user, eff_app = _doc_scope(principal, user_id=user_id, app_id=app_id)
+    if not eff_user:
+        eff_user = ext_config.DEFAULT_USER_ID
+    try:
+        deleted = _core_memory.delete_block(
+            eff_user,
+            block,
+            app_id=eff_app,
+            actor=str(principal.get("id") or "master"),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    if not deleted:
+        raise HTTPException(status_code=404, detail="Core memory block not found")
+    return {"deleted": True, "block": block}
+
+
+@app.get("/v1/reflect/", dependencies=[Depends(verify_auth)])
+@app.get("/v1/reflect", dependencies=[Depends(verify_auth)])
+@app.post("/v1/reflect/", dependencies=[Depends(verify_auth)])
+@app.post("/v1/reflect", dependencies=[Depends(verify_auth)])
+def reflect_endpoint(
+    request: Request,
+    user_id: Optional[str] = Query(None),
+    app_id: Optional[str] = Query(None),
+    min_cluster: int = Query(2, ge=2, le=10),
+    limit: int = Query(12, ge=1, le=50),
+):
+    principal = _principal(request)
+    _enforce_scope(principal, "read")
+    eff_user, eff_app = _doc_scope(principal, user_id=user_id, app_id=app_id)
+    items = _read_all_memories()
+    hidden = _relations.hidden_memory_ids()
+    return reflect_memories(
+        items,
+        user_id=eff_user,
+        app_id=eff_app,
+        min_cluster=min_cluster,
+        limit=limit,
+        hidden_ids=hidden,
+    )
 
 
 @app.api_route(
