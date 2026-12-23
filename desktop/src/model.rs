@@ -515,6 +515,70 @@ pub struct ForgetPreview {
     pub expires_at: Option<String>,
 }
 
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct MemoryValidity {
+    #[serde(default)]
+    pub valid_from: Option<String>,
+    #[serde(default)]
+    pub valid_until: Option<String>,
+    #[serde(default)]
+    pub superseded_by: Option<String>,
+    #[serde(default)]
+    pub is_current: bool,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct CoreMemoryBlock {
+    #[serde(default)]
+    pub block: String,
+    #[serde(default)]
+    pub app_id: Option<String>,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub chars: u64,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct CoreMemoryList {
+    #[serde(default)]
+    pub blocks: Vec<CoreMemoryBlock>,
+    #[serde(default)]
+    pub total_chars: u64,
+    #[serde(default)]
+    pub max_total_chars: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ReflectObservation {
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub frequency: u64,
+    #[serde(default)]
+    pub confidence: f64,
+    #[serde(default)]
+    pub rule: String,
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    #[serde(default)]
+    pub memory_ids: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct ReflectResponse {
+    #[serde(default)]
+    pub considered: u64,
+    #[serde(default)]
+    pub clusters_total: u64,
+    #[serde(default)]
+    pub observations: Vec<ReflectObservation>,
+    #[serde(default)]
+    pub llm_calls: u64,
+}
+
 // ---------------------------------------------------------------------------
 // Memory graph (gateway /v1/graph/): nodes are memories, edges are explicit
 // relations or implicit links (similar/session/file/project).

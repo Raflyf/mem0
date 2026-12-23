@@ -713,6 +713,63 @@ pub fn forget_execute(cfg: &Config, token: &str, ids: &[String]) -> Result<u64, 
     Ok(val.get("deleted").and_then(|v| v.as_u64()).unwrap_or(0))
 }
 
+pub fn fetch_memory_validity(cfg: &Config, id: &str) -> Result<MemoryValidity, String> {
+    let enc = encode_path_segment(id);
+    client_for(cfg)?
+        .get_json::<MemoryValidity>(&format!("/v1/memories/{enc}/validity/"))
+        .map_err(|e| e.message)
+}
+
+pub fn fetch_core_blocks(cfg: &Config, app_id: &str) -> Result<CoreMemoryList, String> {
+    let path = if app_id.trim().is_empty() {
+        "/v1/core/?user_id=rafly".to_string()
+    } else {
+        format!("/v1/core/?user_id=rafly&app_id={}", encode_path_segment(app_id.trim()))
+    };
+    client_for(cfg)?
+        .get_json::<CoreMemoryList>(&path)
+        .map_err(|e| e.message)
+}
+
+pub fn put_core_block(cfg: &Config, block: &str, app_id: &str, text: &str) -> Result<(), String> {
+    let enc = encode_path_segment(&block.trim().to_ascii_lowercase());
+    let mut body = serde_json::json!({ "user_id": "rafly", "text": text.trim() });
+    if !app_id.trim().is_empty() {
+        body["app_id"] = serde_json::json!(app_id.trim());
+    }
+    client_for(cfg)?
+        .put(&format!("/v1/core/{enc}/"), &body)
+        .map(|_| ())
+        .map_err(|e| e.message)
+}
+
+pub fn delete_core_block(cfg: &Config, block: &str, app_id: &str) -> Result<(), String> {
+    let enc = encode_path_segment(&block.trim().to_ascii_lowercase());
+    let path = if app_id.trim().is_empty() {
+        format!("/v1/core/{enc}/?user_id=rafly")
+    } else {
+        format!("/v1/core/{enc}/?user_id=rafly&app_id={}", encode_path_segment(app_id.trim()))
+    };
+    client_for(cfg)?
+        .delete(&path)
+        .map(|_| ())
+        .map_err(|e| e.message)
+}
+
+pub fn fetch_reflect(cfg: &Config, app_id: &str, min_cluster: u32, limit: u32) -> Result<ReflectResponse, String> {
+    let path = if app_id.trim().is_empty() {
+        format!("/v1/reflect/?user_id=rafly&min_cluster={min_cluster}&limit={limit}")
+    } else {
+        format!(
+            "/v1/reflect/?user_id=rafly&app_id={}&min_cluster={min_cluster}&limit={limit}",
+            encode_path_segment(app_id.trim())
+        )
+    };
+    client_for(cfg)?
+        .get_json::<ReflectResponse>(&path)
+        .map_err(|e| e.message)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

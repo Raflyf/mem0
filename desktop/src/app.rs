@@ -176,11 +176,31 @@ pub struct OpsState {
     pub mem_sem_results: Option<Vec<Memory>>,
     pub mem_sem_rx: Option<mpsc::Receiver<Result<Vec<Memory>, String>>>,
 
-    // Memory drawer live history + relations
+    // Memory drawer live history + relations + bi-temporal validity
     pub mem_detail_for: Option<String>,
     pub mem_history: Vec<MemoryHistoryItem>,
     pub mem_relations: Vec<MemoryRelationItem>,
-    pub mem_detail_rx: Option<mpsc::Receiver<(String, Vec<MemoryHistoryItem>, Vec<MemoryRelationItem>)>>,
+    pub mem_validity: Option<MemoryValidity>,
+    pub mem_detail_rx: Option<mpsc::Receiver<(String, Vec<MemoryHistoryItem>, Vec<MemoryRelationItem>, Option<MemoryValidity>)>>,
+
+    // Core Memory blocks (Letta-style)
+    pub core_blocks: Vec<CoreMemoryBlock>,
+    pub core_total_chars: u64,
+    pub core_max_chars: u64,
+    pub core_loading: bool,
+    pub core_error: Option<String>,
+    pub core_app: String,
+    pub core_block_name: String,
+    pub core_block_text: String,
+    pub core_rx: Option<mpsc::Receiver<Result<CoreMemoryList, String>>>,
+    pub core_action_rx: Option<mpsc::Receiver<Result<String, String>>>,
+
+    // Deterministic Reflect (Hindsight-style, 0 LLM calls)
+    pub reflect: Option<ReflectResponse>,
+    pub reflect_loading: bool,
+    pub reflect_error: Option<String>,
+    pub reflect_app: String,
+    pub reflect_rx: Option<mpsc::Receiver<Result<ReflectResponse, String>>>,
 
     // Two-step semantic forget
     pub forget_open: bool,
@@ -396,6 +416,8 @@ impl App {
             ops: OpsState {
                 key_read: true,
                 mem_add_kind: "project_learning".to_string(),
+                core_block_name: "rules".to_string(),
+                core_max_chars: 1200,
                 ..Default::default()
             },
         };
@@ -709,13 +731,69 @@ impl App {
         self.ops.mem_detail_for = Some(id.to_string());
         self.ops.mem_history.clear();
         self.ops.mem_relations.clear();
+        self.ops.mem_validity = None;
         let (cfg, mid, ctx) = (self.cfg.clone(), id.to_string(), self.ctx.clone());
         let (tx, rx) = mpsc::channel();
         self.ops.mem_detail_rx = Some(rx);
         std::thread::spawn(move || {
             let h = api::fetch_memory_history(&cfg, &mid).unwrap_or_default();
             let r = api::fetch_memory_relations(&cfg, &mid).unwrap_or_default();
-            let _ = tx.send((mid, h, r));
+            let v = api::fetch_memory_validity(&cfg, &mid).ok();
+            let _ = tx.send((mid, h, r, v));
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn load_core_blocks(&mut self) {
+        if self.ops.core_rx.is_some() { return; }
+        self.ops.core_loading = true;
+        self.ops.core_error = None;
+        let (cfg, app_id, ctx) = (self.cfg.clone(), self.ops.core_app.clone(), self.ctx.clone());
+        let (tx, rx) = mpsc::channel();
+        self.ops.core_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(api::fetch_core_blocks(&cfg, &app_id));
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn save_core_block(&mut self) {
+        if self.ops.core_action_rx.is_some() { return; }
+        let name = self.ops.core_block_name.trim().to_string();
+        let text = self.ops.core_block_text.trim().to_string();
+        if name.is_empty() || text.is_empty() {
+            self.toast_warning("Core block required", "Enter both block name and text.", None);
+            return;
+        }
+        let (cfg, app_id, ctx) = (self.cfg.clone(), self.ops.core_app.clone(), self.ctx.clone());
+        let (tx, rx) = mpsc::channel();
+        self.ops.core_action_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(api::put_core_block(&cfg, &name, &app_id, &text).map(|()| format!("Core block '{name}' saved.")));
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn remove_core_block(&mut self, name: String) {
+        if self.ops.core_action_rx.is_some() { return; }
+        let (cfg, app_id, ctx) = (self.cfg.clone(), self.ops.core_app.clone(), self.ctx.clone());
+        let (tx, rx) = mpsc::channel();
+        self.ops.core_action_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(api::delete_core_block(&cfg, &name, &app_id).map(|()| format!("Core block '{name}' deleted.")));
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn run_reflect(&mut self) {
+        if self.ops.reflect_rx.is_some() { return; }
+        self.ops.reflect_loading = true;
+        self.ops.reflect_error = None;
+        let (cfg, app_id, ctx) = (self.cfg.clone(), self.ops.reflect_app.clone(), self.ctx.clone());
+        let (tx, rx) = mpsc::channel();
+        self.ops.reflect_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(api::fetch_reflect(&cfg, &app_id, 2, 12));
             ctx.request_repaint();
         });
     }
@@ -827,7 +905,10 @@ impl App {
                 self.ent_page = 0;
                 self.load_graph();
             }
-            Tab::Intel => self.load_intel(),
+            Tab::Intel => {
+                self.load_intel();
+                self.load_core_blocks();
+            }
             Tab::Overview => {}
         }
     }
@@ -1344,11 +1425,43 @@ impl App {
                 Err(e) => self.toast_error("Semantic search failed", e),
             }
         }
-        if let Some((mid, h, r)) = self.ops.mem_detail_rx.as_ref().and_then(|r| r.try_recv().ok()) {
+        if let Some((mid, h, r, v)) = self.ops.mem_detail_rx.as_ref().and_then(|r| r.try_recv().ok()) {
             self.ops.mem_detail_rx = None;
             if self.selected_memory.as_deref() == Some(mid.as_str()) {
                 self.ops.mem_history = h;
                 self.ops.mem_relations = r;
+                self.ops.mem_validity = v;
+            }
+        }
+        if let Some(res) = self.ops.core_rx.as_ref().and_then(|r| r.try_recv().ok()) {
+            self.ops.core_rx = None;
+            self.ops.core_loading = false;
+            match res {
+                Ok(list) => {
+                    self.ops.core_blocks = list.blocks;
+                    self.ops.core_total_chars = list.total_chars;
+                    self.ops.core_max_chars = list.max_total_chars.max(1200);
+                }
+                Err(e) => self.ops.core_error = Some(e),
+            }
+        }
+        if let Some(res) = self.ops.core_action_rx.as_ref().and_then(|r| r.try_recv().ok()) {
+            self.ops.core_action_rx = None;
+            match res {
+                Ok(msg) => {
+                    self.toast_success("Core memory updated", msg);
+                    self.ops.core_block_text.clear();
+                    self.load_core_blocks();
+                }
+                Err(e) => self.toast_error("Core memory failed", e),
+            }
+        }
+        if let Some(res) = self.ops.reflect_rx.as_ref().and_then(|r| r.try_recv().ok()) {
+            self.ops.reflect_rx = None;
+            self.ops.reflect_loading = false;
+            match res {
+                Ok(data) => self.ops.reflect = Some(data),
+                Err(e) => self.ops.reflect_error = Some(e),
             }
         }
         if let Some(res) = self.ops.forget_preview_rx.as_ref().and_then(|r| r.try_recv().ok()) {

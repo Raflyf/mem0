@@ -740,6 +740,30 @@ pub fn memory_drawer(app: &mut App, ui: &mut Ui) {
                         });
                     }
 
+                    // Bi-temporal validity badge (Graphiti-style).
+                    if let Some(v) = app.ops.mem_validity.as_ref() {
+                        ui.add_space(10.0);
+                        hairline(ui);
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(mono("VALIDITY", 8.0, col_accent_dim()));
+                            if v.is_current {
+                                chip(ui, "CURRENT", col_mint(), false);
+                            } else {
+                                chip(ui, "SUPERSEDED", col_gold(), false);
+                            }
+                        });
+                        if let Some(vf) = v.valid_from.as_deref() {
+                            kv_row(ui, "Valid from", &fmt_date_time(Some(vf)));
+                        }
+                        if let Some(vu) = v.valid_until.as_deref() {
+                            kv_row(ui, "Valid until", &fmt_date_time(Some(vu)));
+                        }
+                        if let Some(sb) = v.superseded_by.as_deref() {
+                            kv_row(ui, "Replaced by", &truncate(sb, 20));
+                        }
+                    }
+
                     // Live history & relations loaded on demand when drawer opens.
                     ui.add_space(10.0);
                     hairline(ui);

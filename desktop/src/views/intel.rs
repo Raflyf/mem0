@@ -1,6 +1,6 @@
 //! Gateway intelligence extensions: profile, context, review queue, relations,
 //! and documents. Read-only except review approve/decline.
-use super::{card, chip, ghost_button, hairline, kv_row, masthead, page, section_head};
+use super::{card, chip, filter_input, ghost_button, hairline, kv_row, masthead, page, section_head};
 use crate::app::App;
 use crate::theme::*;
 use crate::widgets::kind_color;
@@ -77,6 +77,8 @@ pub fn intel(app: &mut App, ui: &mut Ui) {
             context_card(app, &mut cols[1]);
         });
         dreaming_card(app, ui);
+        core_memory_card(app, ui);
+        reflect_card(app, ui);
         review_card(app, ui);
         ui.columns(2, |cols| {
             relations_card(app, &mut cols[0]);
@@ -339,6 +341,191 @@ fn dreaming_card(app: &mut App, ui: &mut Ui) {
     });
     if let Some(dry_run) = trigger {
         app.run_dreaming(dry_run);
+    }
+}
+
+fn core_memory_card(app: &mut App, ui: &mut Ui) {
+    let mut reload = false;
+    let mut save = false;
+    let mut delete_name: Option<String> = None;
+    card().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let budget = format!(
+            "{} / {} CHARS",
+            app.ops.core_total_chars,
+            app.ops.core_max_chars.max(1200)
+        );
+        section_head(ui, "3A", "CORE MEMORY BLOCKS", &budget);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+            filter_input(ui, "app", "app scope (blank=global)", &mut app.ops.core_app, 200.0);
+            filter_input(ui, "block", "rules / architecture / state", &mut app.ops.core_block_name, 200.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let busy = app.ops.core_loading;
+                if ui
+                    .add_enabled(!busy, |ui: &mut Ui| {
+                        ghost_button(ui, if busy { "LOADING..." } else { "REFRESH" }, false)
+                    })
+                    .clicked()
+                {
+                    reload = true;
+                }
+            });
+        });
+        ui.add_space(4.0);
+        ui.add(
+            egui::TextEdit::multiline(&mut app.ops.core_block_text)
+                .desired_rows(2)
+                .desired_width(f32::INFINITY)
+                .hint_text(
+                    egui::RichText::new("Durable rules/preferences kept compact inside the budget...")
+                        .font(mono_id(9.0))
+                        .color(col_faint()),
+                )
+                .font(mono_id(9.2))
+                .text_color(col_text()),
+        );
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            let busy = app.ops.core_action_rx.is_some();
+            if ui
+                .add_enabled(!busy && !app.ops.core_block_text.trim().is_empty(), |ui: &mut Ui| {
+                    primary_button(ui, if busy { "SAVING..." } else { "SAVE BLOCK" })
+                })
+                .clicked()
+            {
+                save = true;
+            }
+            for preset in ["rules", "architecture", "preferences", "state"] {
+                if ghost_button(ui, preset, app.ops.core_block_name == preset).clicked() {
+                    app.ops.core_block_name = preset.to_string();
+                    if let Some(existing) = app.ops.core_blocks.iter().find(|b| b.block == preset) {
+                        app.ops.core_block_text = existing.text.clone();
+                    }
+                }
+            }
+        });
+        if let Some(err) = app.ops.core_error.as_deref() {
+            ui.add_space(4.0);
+            ui.label(mono(format!("Core memory: {err}"), 8.2, col_gold()));
+        }
+        if !app.ops.core_blocks.is_empty() {
+            ui.add_space(6.0);
+            hairline(ui);
+            ui.add_space(4.0);
+            for b in &app.ops.core_blocks {
+                item_box(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        chip(ui, &b.block, col_accent(), false);
+                        if let Some(a) = b.app_id.as_deref() {
+                            chip(ui, a, col_dim(), false);
+                        }
+                        ui.label(mono(format!("{} chars", b.chars), 7.8, col_faint()));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ghost_button(ui, "DELETE", false).clicked() {
+                                delete_name = Some(b.block.clone());
+                            }
+                        });
+                    });
+                    ui.add(egui::Label::new(body(&b.text, 10.8, col_text())).wrap());
+                });
+            }
+        }
+    });
+    if reload {
+        app.load_core_blocks();
+    }
+    if save {
+        app.save_core_block();
+    }
+    if let Some(name) = delete_name {
+        app.remove_core_block(name);
+    }
+}
+
+fn reflect_card(app: &mut App, ui: &mut Ui) {
+    let mut run = false;
+    let mut promote_rule: Option<String> = None;
+    card().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let right = app
+            .ops
+            .reflect
+            .as_ref()
+            .map(|r| format!("{} OBS  /  {} LLM CALLS", r.observations.len(), r.llm_calls))
+            .unwrap_or_else(|| "ZERO LLM CALLS".to_string());
+        section_head(ui, "3B", "REFLECT (PATTERN DISTILLATION)", &right);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+            filter_input(ui, "app", "app scope (optional)", &mut app.ops.reflect_app, 210.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let busy = app.ops.reflect_loading;
+                if ui
+                    .add_enabled(!busy, |ui: &mut Ui| {
+                        ghost_button(ui, if busy { "ANALYZING..." } else { "RUN REFLECT" }, busy)
+                    })
+                    .clicked()
+                {
+                    run = true;
+                }
+            });
+        });
+        if let Some(err) = app.ops.reflect_error.as_deref() {
+            ui.add_space(4.0);
+            ui.label(mono(format!("Reflect: {err}"), 8.2, col_gold()));
+        }
+        if let Some(res) = app.ops.reflect.as_ref() {
+            ui.add_space(4.0);
+            ui.label(mono(
+                format!(
+                    "Scanned {} memories into {} clusters ({} recurring patterns).",
+                    res.considered, res.clusters_total, res.observations.len()
+                ),
+                8.0,
+                col_faint(),
+            ));
+            ui.add_space(4.0);
+            if res.observations.is_empty() {
+                empty_hint(ui, "No recurring patterns found for this scope.");
+            } else {
+                ScrollArea::vertical()
+                    .id_salt("intel_reflect_scroll")
+                    .auto_shrink([false, true])
+                    .max_height(220.0)
+                    .show(ui, |ui| {
+                        for obs in &res.observations {
+                            item_box(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    chip(ui, &obs.kind, kind_color(&obs.kind), false);
+                                    chip(ui, &format!("x{}", obs.frequency), col_cyan(), false);
+                                    ui.label(mono(
+                                        format!("{:.0}%  [{}]", obs.confidence * 100.0, obs.keywords.join(", ")),
+                                        7.8,
+                                        col_faint(),
+                                    ));
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if ghost_button(ui, "TO CORE", false).clicked() {
+                                            promote_rule = Some(obs.rule.clone());
+                                        }
+                                    });
+                                });
+                                ui.add_space(2.0);
+                                ui.add(egui::Label::new(body(&obs.rule, 10.8, col_text())).wrap());
+                            });
+                        }
+                    });
+            }
+        } else {
+            empty_hint(ui, "Click RUN REFLECT to distill recurring errors/learnings into reusable rules.");
+        }
+    });
+    if run {
+        app.run_reflect();
+    }
+    if let Some(rule) = promote_rule {
+        app.ops.core_block_name = "rules".to_string();
+        app.ops.core_block_text = rule;
+        app.toast_info("Loaded into Core Memory", "Review and click SAVE BLOCK to store.");
     }
 }
 
