@@ -138,6 +138,21 @@ class LlmProxyTests(unittest.TestCase):
         self.assertAlmostEqual(body["data"][0]["embedding"][0], 0.6, places=4)
         self.assertAlmostEqual(body["data"][0]["embedding"][1], 0.8, places=4)
 
+    def test_local_embeddings_cache_hits_skip_upstream(self) -> None:
+        fake = _FakeResp(
+            200,
+            {"data": [{"index": 0, "embedding": [3.0, 4.0, 0.0, 0.0]}], "usage": {"prompt_tokens": 4}},
+        )
+        with mock.patch.object(self.mod._CLIENT, "post", return_value=fake) as post_mock:
+            r1 = self.mod._proxy_local_embeddings({"input": "cached query", "dimensions": 4})
+            r2 = self.mod._proxy_local_embeddings({"input": "cached query", "dimensions": 4})
+        self.assertEqual(r1.status_code, 200)
+        self.assertEqual(r2.status_code, 200)
+        self.assertEqual(post_mock.call_count, 1)
+        b1 = json.loads(r1.body.decode("utf-8"))
+        b2 = json.loads(r2.body.decode("utf-8"))
+        self.assertEqual(b1["data"][0]["embedding"], b2["data"][0]["embedding"])
+
     def test_gemini_health_does_not_hardcode_dims(self) -> None:
         saved = self.mod.LOCAL_EMBED_URL
         self.mod.LOCAL_EMBED_URL = ""

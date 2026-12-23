@@ -1208,6 +1208,37 @@ def _expand_clause_scope(clause: Dict[str, Any], all_items: List[Dict[str, Any]]
     return expanded
 
 
+def _clause_subsumes(general: Dict[str, Any], specific: Dict[str, Any]) -> bool:
+    """Return True when every equality constraint in ``general`` is also in ``specific``."""
+    for key, val in general.items():
+        if key not in specific:
+            return False
+        sval = specific[key]
+        if isinstance(val, dict) and isinstance(sval, dict):
+            if not _clause_subsumes(val, sval):
+                return False
+        elif sval != val:
+            return False
+    return True
+
+
+def _prune_subsumed_clauses(clauses: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Drop redundant DNF clauses strictly covered by a broader clause."""
+    if len(clauses) <= 1:
+        return clauses
+    kept: List[Dict[str, Any]] = []
+    for i, cand in enumerate(clauses):
+        if any(
+            j != i
+            and _clause_subsumes(other, cand)
+            and (len(other) < len(cand) or j < i)
+            for j, other in enumerate(clauses)
+        ):
+            continue
+        kept.append(cand)
+    return kept or clauses
+
+
 def _search_once(clause: Dict[str, Any], query: str, top_k: int, threshold: Any, explain: bool, show_expired: bool) -> List[Dict[str, Any]]:
     payload: Dict[str, Any] = {"query": query, "filters": clause, "top_k": top_k}
     if threshold is not None:
@@ -1487,6 +1518,7 @@ def _search_memories_core(
         if sig not in seen:
             seen.add(sig)
             unique.append(clause)
+    unique = _prune_subsumed_clauses(unique)
     if not unique:
         # Without an explicit entity filter the read model supplies the scope.
         # If that read failed we must not pretend the search succeeded.

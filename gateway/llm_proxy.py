@@ -9,6 +9,8 @@ internal Docker `mem0_network` dan tidak dipublikasikan ke host/Internet.
 
 from __future__ import annotations
 
+from collections import OrderedDict
+import hashlib
 import logging
 import math
 import os
@@ -61,6 +63,8 @@ LOCAL_EMBED_MODEL: str = (os.getenv("MEM0_LOCAL_EMBED_MODEL") or "Qwen3-Embeddin
 LOCAL_EMBED_DIMS: int = int(os.getenv("MEM0_LOCAL_EMBED_DIMS", "768"))
 LOCAL_EMBED_MAX_CHARS: int = int(os.getenv("MEM0_LOCAL_EMBED_MAX_CHARS", "2000"))
 LOCAL_EMBED_LONG_THRESHOLD: int = int(os.getenv("MEM0_LOCAL_EMBED_LONG_THRESHOLD", "480"))
+LOCAL_EMBED_CACHE_MAX: int = max(0, int(os.getenv("MEM0_LOCAL_EMBED_CACHE_MAX", "512")))
+LOCAL_EMBED_CACHE_TTL: float = max(0.0, float(os.getenv("MEM0_LOCAL_EMBED_CACHE_TTL", "600")))
 
 CHAT_ATTEMPT_TIMEOUT = float(os.getenv("MEM0_LLM_ATTEMPT_TIMEOUT", "50"))
 CHAT_TOTAL_DEADLINE = float(os.getenv("MEM0_LLM_TOTAL_DEADLINE", "95"))
@@ -74,6 +78,7 @@ _LOCK = threading.Lock()
 _KEY_ROTATION = 0
 _KEY_COOLDOWN: Dict[Tuple[int, str], float] = {}
 _MODEL_COOLDOWN: Dict[str, float] = {}
+_EMBED_CACHE: "OrderedDict[Tuple[str, int], Tuple[float, List[float]]]" = OrderedDict()
 _CLIENT = httpx.Client(
     limits=httpx.Limits(max_connections=64, max_keepalive_connections=24),
     follow_redirects=False,
@@ -411,6 +416,43 @@ def _trim_local_embed_text(value: str, limit: int) -> str:
     return f"{value[:head].rstrip()}{sep}{value[-tail:].lstrip()}"
 
 
+def _embed_cache_key(text: str, target_dims: int) -> Tuple[str, int]:
+    return (hashlib.sha256(text.encode("utf-8", "replace")).hexdigest(), target_dims)
+
+
+def _embed_cache_get(text: str, target_dims: int) -> Optional[List[float]]:
+    if LOCAL_EMBED_CACHE_MAX <= 0 or LOCAL_EMBED_CACHE_TTL <= 0.0:
+        return None
+    if len(text) > LOCAL_EMBED_LONG_THRESHOLD:
+        return None
+    key = _embed_cache_key(text, target_dims)
+    now = time.monotonic()
+    with _LOCK:
+        entry = _EMBED_CACHE.get(key)
+        if not entry:
+            return None
+        expires_at, vec = entry
+        if expires_at <= now:
+            _EMBED_CACHE.pop(key, None)
+            return None
+        _EMBED_CACHE.move_to_end(key)
+        return vec
+
+
+def _embed_cache_put(text: str, target_dims: int, vec: List[float]) -> None:
+    if LOCAL_EMBED_CACHE_MAX <= 0 or LOCAL_EMBED_CACHE_TTL <= 0.0:
+        return
+    if len(text) > LOCAL_EMBED_LONG_THRESHOLD:
+        return
+    key = _embed_cache_key(text, target_dims)
+    expires_at = time.monotonic() + LOCAL_EMBED_CACHE_TTL
+    with _LOCK:
+        _EMBED_CACHE[key] = (expires_at, vec)
+        _EMBED_CACHE.move_to_end(key)
+        while len(_EMBED_CACHE) > LOCAL_EMBED_CACHE_MAX:
+            _EMBED_CACHE.popitem(last=False)
+
+
 def _post_local_embed_batch(
     batch: List[Tuple[int, str]], target_dims: int
 ) -> Tuple[List[List[float]], int]:
@@ -494,6 +536,17 @@ def _proxy_local_embeddings(payload: Dict[str, Any]) -> JSONResponse:
     total_prompt_tokens = 0
     total_queue_ms = 0.0
     total_run_ms = 0.0
+    cache_hits = 0
+
+    # Serve cached short/query embeddings immediately without entering the CPU queue.
+    uncached: List[Tuple[int, str]] = []
+    for idx, txt in enumerate(inputs):
+        cached = _embed_cache_get(txt, target_dims)
+        if cached is not None:
+            cache_hits += 1
+            out_data.append({"object": "embedding", "index": idx, "embedding": cached})
+        else:
+            uncached.append((idx, txt))
 
     # Tiap batch <= LOCAL_EMBED_MAX_CHARS total (maks 4 item) agar satu job
     # antrean berdurasi pendek dan query pendek bisa menyela di antara batch.
@@ -501,7 +554,7 @@ def _proxy_local_embeddings(payload: Dict[str, Any]) -> JSONResponse:
     batches: List[List[Tuple[int, str]]] = []
     cur_batch: List[Tuple[int, str]] = []
     cur_chars = 0
-    for idx, txt in enumerate(inputs):
+    for idx, txt in uncached:
         if cur_batch and (len(cur_batch) >= 4 or cur_chars + len(txt) > batch_char_limit):
             batches.append(cur_batch)
             cur_batch = []
@@ -556,9 +609,11 @@ def _proxy_local_embeddings(payload: Dict[str, Any]) -> JSONResponse:
         total_queue_ms += queue_ms
         total_run_ms += float(meta.get("run_ms") or 0.0)
         total_prompt_tokens += prompt_tokens
-        for (orig_idx, _), vector in zip(batch, vectors):
+        for (orig_idx, orig_txt), vector in zip(batch, vectors):
+            _embed_cache_put(orig_txt, target_dims, vector)
             out_data.append({"object": "embedding", "index": orig_idx, "embedding": vector})
 
+    out_data.sort(key=lambda item: int(item["index"]))
     elapsed = time.monotonic() - started
     _log_attempt(
         "embeddings_local",
@@ -568,7 +623,7 @@ def _proxy_local_embeddings(payload: Dict[str, Any]) -> JSONResponse:
         200,
         elapsed,
         (
-            f"n={len(out_data)} dims={target_dims} batches={len(batches)} trimmed={trimmed_count} "
+            f"n={len(out_data)} dims={target_dims} batches={len(batches)} hits={cache_hits} trimmed={trimmed_count} "
             f"qwait_ms={total_queue_ms:.0f} run_ms={total_run_ms:.0f} pending={_EMBED_QUEUE.pending()}"
         ),
     )
