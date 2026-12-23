@@ -184,6 +184,13 @@ MEM0_CONFIG_CACHE_TTL=900
 
 Generate secrets with `openssl rand -hex 32` and keep both files out of git.
 
+**Repository root `.env`** (see `.env.example`) - local operator/client configuration (gitignored, never commit):
+
+- `MEM0_VPS_URL`, `MEM0_SERVER_API_KEY` - public gateway URL and client API token
+- `MEM0_DASHBOARD_PRIVATE_URL` - private official dashboard admin URL
+- `MEM0_INSTABOX_API_KEY`, `MEM0_INSTABOX_MACHINE_ID`, `MEM0_INSTABOX_MACHINE_NAME`, `INSTABOX_API_BASE` - InstaBox VPS telemetry/exec settings for the Mem0 machine
+- `MEM0_BACKUP_PASSPHRASE` - backup encryption passphrase for Ops backup/restore scripts
+
 ### Gateway API surface
 
 All `/v1/*`, `/v2/*` and `/v3/*` routes require `Authorization: Bearer <MEM0_SERVER_API_KEY>`; `/health` is unauthenticated. `/search` accepts either the gateway API token or an official dashboard JWT.
