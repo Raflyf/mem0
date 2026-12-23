@@ -1364,8 +1364,15 @@ _EXACT_TOKEN_RE = re.compile(r"[A-Za-z0-9_./:-]{2,}")
 _STOPWORDS_HYBRID = {
     "the", "and", "for", "with", "from", "this", "that", "have", "what", "how",
     "are", "was", "were", "can", "will", "not", "but", "into", "about", "does",
+    "by", "when", "using", "used", "use", "during", "while", "after", "before",
+    "in", "on", "at", "to", "of", "is", "be", "as", "an", "or", "it", "no", "if",
+    "code", "script", "file", "files", "tool", "command", "executing", "execute",
+    "execution", "running", "run", "project", "memory", "memories", "user", "agent",
+    "coding", "session", "date", "december", "january", "february", "march", "april",
+    "may", "june", "july", "august", "september", "october", "november", "workspace",
     "yang", "untuk", "dengan", "dari", "pada", "atau", "juga", "bisa", "akan",
     "sudah", "belum", "tidak", "kalau", "bagaimana", "cara", "apakah", "sekarang",
+    "dan", "di", "ke", "ini", "itu", "saat", "oleh", "ada",
 }
 _REFLECT_KINDS = {"error_resolution", "project_learning", "decision", "verification", "implementation"}
 

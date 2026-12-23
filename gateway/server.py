@@ -2262,6 +2262,9 @@ def list_memories(request: Request, body: Optional[Dict[str, Any]] = Body(defaul
     else:
         matched = all_items
     matched = _filter_principal_items(matched, principal)
+    id_prefix = str(request.query_params.get("id_prefix") or "").strip().lower()
+    if id_prefix:
+        matched = [m for m in matched if str(m.get("id") or "").lower().startswith(id_prefix)]
     sort_raw = str(request.query_params.get("sort") or b.get("sort") or "updated_at:desc")
     field, _, direction = sort_raw.partition(":")
     field = field.strip() or "updated_at"
