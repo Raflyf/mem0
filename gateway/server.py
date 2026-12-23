@@ -1736,8 +1736,8 @@ def health():
     rm_public = {
         "enabled": bool(rm.get("enabled")),
         "source": rm.get("source"),
-        "cached": rm.get("cached"),
-        "count": rm.get("count"),
+        "cached_items": rm.get("cached_items"),
+        "cache_ttl_seconds": rm.get("cache_ttl_seconds"),
         "has_error": bool(rm.get("error")),
     }
     return {

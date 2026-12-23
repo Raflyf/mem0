@@ -12,6 +12,7 @@ RUN pip install --no-cache-dir -r requirements.txt "mem0ai==2.2.1" "google-genai
     && python -m spacy download en_core_web_sm
 
 COPY repo/server/ ./
+COPY repo/mem0/memory/main.py /usr/local/lib/python3.12/site-packages/mem0/memory/main.py
 
 EXPOSE 8000
 

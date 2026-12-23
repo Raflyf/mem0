@@ -1,3 +1,36 @@
+diff --git a/mem0/memory/main.py b/mem0/memory/main.py
+index e750edb..ad32cd2 100644
+--- a/mem0/memory/main.py
++++ b/mem0/memory/main.py
+@@ -1037,6 +1037,11 @@ class Memory(MemoryBase):
+             mem_metadata["updated_at"] = mem_metadata["created_at"]
+             if mem.get("attributed_to"):
+                 mem_metadata["attributed_to"] = mem["attributed_to"]
++            linked = mem.get("linked_memory_ids")
++            if isinstance(linked, list):
++                clean_links = list(dict.fromkeys(str(x).strip() for x in linked if x and str(x).strip()))
++                if clean_links:
++                    mem_metadata["linked_memory_ids"] = clean_links
+ 
+             records.append((memory_id, text, embed_map[text], mem_metadata))
+ 
+@@ -1206,10 +1211,12 @@ class Memory(MemoryBase):
+         # Phase 8: Save messages + return
+         self.db.save_messages(messages, session_scope)
+ 
+-        returned_memories = [
+-            {"id": r[0], "memory": r[1], "event": "ADD"}
+-            for r in persisted_records
+-        ]
++        returned_memories = []
++        for r in persisted_records:
++            item = {"id": r[0], "memory": r[1], "event": "ADD"}
++            if r[3].get("linked_memory_ids"):
++                item["linked_memory_ids"] = list(r[3]["linked_memory_ids"])
++            returned_memories.append(item)
+ 
+         keys, encoded_ids = process_telemetry_filters(filters)
+         capture_event(
 diff --git a/server/alembic/versions/007_create_webhooks.py b/server/alembic/versions/007_create_webhooks.py
 new file mode 100644
 index 0000000..dd49731
@@ -5080,10 +5113,10 @@ index 0000000..7c814fa
 +    return MessageResponse(message="Category deleted.")
 diff --git a/server/routers/export.py b/server/routers/export.py
 new file mode 100644
-index 0000000..8b114a4
+index 0000000..694fc79
 --- /dev/null
 +++ b/server/routers/export.py
-@@ -0,0 +1,147 @@
+@@ -0,0 +1,154 @@
 +from __future__ import annotations
 +
 +import csv
@@ -5168,6 +5201,13 @@ index 0000000..8b114a4
 +    return [_serialize_memory(row) for row in rows]
 +
 +
++def _csv_safe(value: Any) -> str:
++    text = str(value or "")
++    if text and text[0] in ("=", "+", "-", "@", "\t", "\r"):
++        return "'" + text
++    return text
++
++
 +def _flatten(record: Dict[str, Any]) -> Dict[str, str]:
 +    meta = record.get("metadata") or {}
 +    categories = meta.get("categories")
@@ -5176,14 +5216,14 @@ index 0000000..8b114a4
 +    if not categories:
 +        categories = meta.get("category") or ""
 +    return {
-+        "id": str(record.get("id") or ""),
-+        "memory": str(record.get("memory") or ""),
-+        "user_id": str(record.get("user_id") or ""),
-+        "agent_id": str(record.get("agent_id") or ""),
-+        "run_id": str(record.get("run_id") or ""),
-+        "created_at": str(record.get("created_at") or ""),
-+        "updated_at": str(record.get("updated_at") or ""),
-+        "categories": str(categories),
++        "id": _csv_safe(record.get("id")),
++        "memory": _csv_safe(record.get("memory")),
++        "user_id": _csv_safe(record.get("user_id")),
++        "agent_id": _csv_safe(record.get("agent_id")),
++        "run_id": _csv_safe(record.get("run_id")),
++        "created_at": _csv_safe(record.get("created_at")),
++        "updated_at": _csv_safe(record.get("updated_at")),
++        "categories": _csv_safe(categories),
 +    }
 +
 +
@@ -5233,10 +5273,10 @@ index 0000000..8b114a4
 +    )
 diff --git a/server/routers/webhooks.py b/server/routers/webhooks.py
 new file mode 100644
-index 0000000..c8ddb7e
+index 0000000..0d88ae6
 --- /dev/null
 +++ b/server/routers/webhooks.py
-@@ -0,0 +1,167 @@
+@@ -0,0 +1,166 @@
 +import json
 +import logging
 +import secrets
@@ -5254,7 +5294,7 @@ index 0000000..c8ddb7e
 +
 +from models import Webhook
 +from schemas import MessageResponse
-+from webhook_dispatch import WEBHOOK_EVENTS, deliver_test
++from webhook_dispatch import WEBHOOK_EVENTS, deliver_test, validate_webhook_url
 +
 +router = APIRouter(prefix="/webhooks", tags=["webhooks"])
 +
@@ -5296,11 +5336,10 @@ index 0000000..c8ddb7e
 +
 +
 +def _validate_url(url: str) -> str:
-+    cleaned = url.strip()
-+    parsed = urlparse(cleaned)
-+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
-+        raise HTTPException(status_code=400, detail="URL must be a valid http(s) endpoint.")
-+    return cleaned
++    try:
++        return validate_webhook_url(url)
++    except ValueError as exc:
++        raise HTTPException(status_code=400, detail=str(exc))
 +
 +
 +def _validate_events(events: List[str]) -> List[str]:
@@ -5406,10 +5445,10 @@ index 0000000..c8ddb7e
 +    return {"delivered": True, "status_code": status_code}
 diff --git a/server/webhook_dispatch.py b/server/webhook_dispatch.py
 new file mode 100644
-index 0000000..d59f337
+index 0000000..16a5e0f
 --- /dev/null
 +++ b/server/webhook_dispatch.py
-@@ -0,0 +1,169 @@
+@@ -0,0 +1,224 @@
 +"""Async webhook delivery for self-hosted Mem0.
 +
 +Events are fanned out on a daemon worker thread so the memory API never blocks
@@ -5426,7 +5465,10 @@ index 0000000..d59f337
 +import queue
 +import threading
 +import urllib.error
++import ipaddress
++import socket
 +import urllib.request
++from urllib.parse import urlparse
 +import uuid
 +from datetime import datetime, timezone
 +from typing import Any, Dict, List, Optional
@@ -5503,10 +5545,62 @@ index 0000000..d59f337
 +        return targets
 +
 +
-+def _post(url: str, body: bytes, headers: Dict[str, str]) -> Optional[int]:
-+    request = urllib.request.Request(url, data=body, method="POST", headers=headers)
++
++_BLOCKED_HOSTS = {
++    "localhost",
++    "postgres",
++    "mem0",
++    "llm_proxy",
++    "embed_local",
++    "redis",
++    "host.docker.internal",
++}
++
++
++def validate_webhook_url(url: str) -> str:
++    cleaned = (url or "").strip()
++    parsed = urlparse(cleaned)
++    if parsed.scheme not in ("http", "https") or not parsed.netloc or not parsed.hostname:
++        raise ValueError("URL must be a valid http(s) endpoint.")
++    host = parsed.hostname.lower().rstrip(".")
++    if host in _BLOCKED_HOSTS or host.endswith(".local") or host.endswith(".internal"):
++        raise ValueError("Webhook target host is not permitted.")
 +    try:
-+        with urllib.request.urlopen(request, timeout=DELIVERY_TIMEOUT_SECONDS) as response:
++        port = parsed.port or (443 if parsed.scheme == "https" else 80)
++        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
++    except socket.gaierror as exc:
++        raise ValueError(f"Webhook host could not be resolved: {exc}")
++    for info in infos:
++        ip = ipaddress.ip_address(info[4][0])
++        if (
++            ip.is_private
++            or ip.is_loopback
++            or ip.is_link_local
++            or ip.is_multicast
++            or ip.is_reserved
++            or ip.is_unspecified
++        ):
++            raise ValueError("Webhook target IP range is not permitted.")
++    return cleaned
++
++
++class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
++    def redirect_request(self, req, fp, code, msg, headers, newurl):
++        raise urllib.error.HTTPError(req.full_url, code, "Redirects are disabled for webhooks", headers, fp)
++
++
++_OPENER = urllib.request.build_opener(_NoRedirectHandler)
++
++
++def _post(url: str, body: bytes, headers: Dict[str, str]) -> Optional[int]:
++    try:
++        safe_url = validate_webhook_url(url)
++    except ValueError as exc:
++        logging.warning("Webhook target rejected for %s: %s", url, exc)
++        return None
++    request = urllib.request.Request(safe_url, data=body, method="POST", headers=headers)
++    try:
++        with _OPENER.open(request, timeout=DELIVERY_TIMEOUT_SECONDS) as response:
 +            return response.status
 +    except urllib.error.HTTPError as exc:
 +        return exc.code
