@@ -71,20 +71,28 @@ class KeyService:
         self._lock = threading.Lock()
 
     def authenticate(self, token: str) -> Optional[Dict[str, Any]]:
-        if not token:
+        if not token or not self.master_token:
             return None
-        if hmac.compare_digest(token, self.master_token):
+        if hmac.compare_digest(
+            token.encode("utf-8", errors="strict"),
+            self.master_token.encode("utf-8", errors="strict"),
+        ):
             return master_principal()
         digest = hash_token(token)
         now = time.monotonic()
+        touch_key_id: Optional[str] = None
+        cached_principal: Optional[Dict[str, Any]] = None
         with self._lock:
             cached = self._cache.get(digest)
             if cached and (now - cached["fetched_at"]) < self.CACHE_TTL:
-                principal = dict(cached["principal"])
+                cached_principal = dict(cached["principal"])
                 if now - cached.get("touched_at", 0.0) >= self.TOUCH_INTERVAL:
-                    self._touch(cached["key_id"])
+                    touch_key_id = cached["key_id"]
                     cached["touched_at"] = now
-                return principal
+        if cached_principal is not None:
+            if touch_key_id:
+                self._touch(touch_key_id)
+            return cached_principal
         row = self.store.query_one(
             "SELECT id, name, scopes, user_id, app_id, expires_at, revoked_at, last_used_at "
             "FROM {p}scoped_keys WHERE key_hash = ?",
@@ -108,6 +116,12 @@ class KeyService:
             "key_id": str(row.get("id")),
         }
         with self._lock:
+            if len(self._cache) >= 512:
+                expired = [
+                    k for k, v in self._cache.items() if (now - v["fetched_at"]) >= self.CACHE_TTL
+                ]
+                for k in expired:
+                    self._cache.pop(k, None)
             self._cache[digest] = {
                 "principal": principal,
                 "fetched_at": now,
@@ -148,9 +162,8 @@ class KeyService:
                 cleaned.append(value)
         if not cleaned:
             raise ValueError("at least one scope is required")
-        if "admin" in cleaned and "*" not in cleaned and "read" not in cleaned and "write" not in cleaned:
-            # Admin is powerful but the explicit list still controls actions.
-            pass
+        # 'admin' grants all scopes via has_scope(); tenant isolation is still
+        # enforced by user_id/app_id checks in the gateway routes.
         expires_at = None
         if expires_in_days is not None:
             try:

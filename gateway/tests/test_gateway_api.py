@@ -223,6 +223,28 @@ class GatewayApiTests(unittest.TestCase):
         body = self.client.get("/v1/graph/", headers=_support.AUTH).json()
         self.assertGreater(body["node_count"], 0)
         self.assertEqual(body["node_count"], len(body["nodes"]))
+        self.assertEqual(body["node_count"], len({n["id"] for n in body["nodes"]}))
+        self.assertIn("implicit_edges", body)
+        self.assertIn("degree", body["nodes"][0])
+        # The sample fixture has two identical memories; the SQLite fallback
+        # lexical similarity must link them with an implicit edge.
+        self.assertGreaterEqual(body["implicit_edges"], 1)
+        similar = [e for e in body["edges"] if e["relation"] == "similar"]
+        self.assertTrue(similar)
+        self.assertTrue(all(e["implicit"] for e in similar))
+        pairs = [(min(e["source"], e["target"]), max(e["source"], e["target"])) for e in body["edges"]]
+        self.assertEqual(len(pairs), len(set(pairs)))
+
+        explicit_only = self.client.get(
+            "/v1/graph/", params={"include_implicit": "false"}, headers=_support.AUTH
+        ).json()
+        self.assertEqual(explicit_only["implicit_edges"], 0)
+        self.assertTrue(all(not e["implicit"] for e in explicit_only["edges"]))
+
+        doubled = self.client.get(
+            "/v1/graph/?include_implicit=true&include_implicit=true", headers=_support.AUTH
+        )
+        self.assertEqual(doubled.status_code, 200)
 
     # ---------------------------------------------------------------- forget
     def test_forget_preview_then_execute(self) -> None:
@@ -330,6 +352,93 @@ class GatewayApiTests(unittest.TestCase):
         self.assertEqual(self.client.get("/v1/memories/").status_code, 401)
         bad = {"Authorization": "Token nope"}
         self.assertEqual(self.client.get("/v1/memories/", headers=bad).status_code, 401)
+
+    def test_scoped_key_cannot_mass_delete_other_user_or_read_admin_logs(self) -> None:
+        alice_key = self.client.post(
+            "/v1/access/keys/",
+            json={"name": "alice-del", "scopes": ["read", "delete"], "user_id": "alice"},
+            headers=_support.AUTH,
+        ).json()
+        headers = {"Authorization": f"Token {alice_key['token']}"}
+        self.assertEqual(
+            self.client.delete("/v1/memories/", params={"user_id": "bob"}, headers=headers).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.delete("/v1/memories/", params={"agent_id": "opencode"}, headers=headers).status_code,
+            200,
+        )
+        # No cross-user delete ran via upstream bulk DELETE /memories.
+        self.assertEqual(self.fake.deleted, [])
+        self.assertEqual(self.client.get("/v1/requests/", headers=headers).status_code, 403)
+        self.assertEqual(self.client.get("/v1/history/", headers=headers).status_code, 403)
+        self.assertEqual(self.client.get("/v1/event/sync-missing/", headers=headers).status_code, 404)
+
+    def test_tenant_scoped_admin_cannot_access_global_admin_routes(self) -> None:
+        scoped_admin = self.client.post(
+            "/v1/access/keys/",
+            json={"name": "app-admin", "scopes": ["admin"], "user_id": "rafly", "app_id": "video-studio"},
+            headers=_support.AUTH,
+        ).json()
+        headers = {"Authorization": f"Token {scoped_admin['token']}"}
+        self.assertEqual(self.client.put("/v1/context/org/", json={"text": "hijack"}, headers=headers).status_code, 403)
+        self.assertEqual(self.client.get("/v1/review/", headers=headers).status_code, 403)
+        self.assertEqual(self.client.get("/v1/relations/", headers=headers).status_code, 403)
+        self.assertEqual(self.client.get("/v1/dreaming/status/", headers=headers).status_code, 403)
+        self.assertEqual(self.client.post("/v1/dreaming/run/", json={"dry_run": True}, headers=headers).status_code, 403)
+
+    def test_invalid_m0k_token_on_compat_search_fails_closed(self) -> None:
+        res = self.client.post(
+            "/search",
+            json={"query": "Indonesian"},
+            headers={"Authorization": "Bearer m0k_invalid_revoked"},
+        )
+        self.assertEqual(res.status_code, 401)
+
+    def test_no_slash_aliases_and_graph_truncated_boundary(self) -> None:
+        search = self.client.post(
+            "/v1/memories/search",
+            json={"query": "Indonesian", "top_k": 5},
+            headers=_support.AUTH,
+            follow_redirects=False,
+        )
+        self.assertEqual(search.status_code, 200)
+        graph_exact = self.client.get(
+            "/v1/graph",
+            params={"limit": 6},
+            headers=_support.AUTH,
+            follow_redirects=False,
+        )
+        self.assertEqual(graph_exact.status_code, 200)
+        self.assertFalse(graph_exact.json()["truncated"])
+
+    def test_path_id_validation_rejects_traversal(self) -> None:
+        res = self.client.get("/v1/memories/bad..id/", headers=_support.AUTH)
+        self.assertEqual(res.status_code, 400)
+
+    def test_context_build_prompt_does_not_duplicate_caller_when_org_empty(self) -> None:
+        from mem0_ext.intelligence import ContextService
+
+        ctx = ContextService(self.server._ext_store)
+        ctx.set_scope("u1", "a1", "S" * 1200, actor="tester")
+        prompt = ctx.build_prompt("C" * 3500, "u1", "a1")
+        self.assertIsNotNone(prompt)
+        self.assertEqual(prompt.count("## Caller instructions"), 1)
+        self.assertLessEqual(len(prompt), 4000)
+
+    def test_profile_handles_non_numeric_weight(self) -> None:
+        from mem0_ext.intelligence import build_profile
+
+        items = [
+            {
+                "id": "m-weight",
+                "memory": "User prefers concise Rust code.",
+                "user_id": "rafly",
+                "metadata": {"kind": "decision", "profile_section": "static", "profile_weight": "high"},
+            }
+        ]
+        out = build_profile(items, set(), user_id="rafly")
+        self.assertEqual(len(out["profile"]["static"]), 1)
 
 
 if __name__ == "__main__":

@@ -32,7 +32,7 @@ class RelationTests(unittest.TestCase):
             "linked",
         )
 
-    def test_propose_relations_creates_review_and_hides_old(self) -> None:
+    def test_propose_relations_creates_review_without_auto_hiding(self) -> None:
         old = _support.memory("old-1", "User prefers Indonesian answers with no emojis.")
         new = _support.memory("new-1", "User prefers Indonesian answers with no emojis.")
         created = self.service.propose_relations([new], [old, new])
@@ -41,13 +41,18 @@ class RelationTests(unittest.TestCase):
         review = self.service.list_review()
         self.assertEqual(review["total"], 1)
         self.assertEqual(review["results"][0]["kind"], "relation")
+        # Suggested relations must not hide memories until confirmed.
+        self.assertNotIn("old-1", self.service.hidden_memory_ids())
+        self.service.decide_review(review["results"][0]["id"], "approve", "tester")
         self.assertIn("old-1", self.service.hidden_memory_ids())
 
-    def test_declining_review_unhides_old_memory(self) -> None:
+    def test_declining_review_keeps_old_memory_visible(self) -> None:
         old = _support.memory("old-2", "Deploy gateway on port 8000.")
         new = _support.memory("new-2", "Deploy gateway on port 8000.")
         self.service.propose_relations([new], [old, new])
         review = self.service.list_review()["results"][0]
+        self.service.decide_review(review["id"], "approve", "tester")
+        self.assertIn("old-2", self.service.hidden_memory_ids())
         decided = self.service.decide_review(review["id"], "decline", "tester")
         self.assertEqual(decided["status"], "declined")
         self.assertNotIn("old-2", self.service.hidden_memory_ids())
@@ -102,6 +107,42 @@ class RelationTests(unittest.TestCase):
             ttl_seconds=99999,
         )
         self.assertEqual(preview["count"], 100)
+
+    def test_claim_forget_preview_is_atomic(self) -> None:
+        preview = self.service.create_forget_preview(
+            owner_id="master",
+            query="q",
+            user_id=None,
+            app_id=None,
+            agent_id=None,
+            candidates=[{"id": "m-1", "memory": "x"}],
+        )
+        self.assertTrue(self.service.claim_forget_preview(preview["token"]))
+        self.assertFalse(self.service.claim_forget_preview(preview["token"]))
+
+    def test_dream_cycle_isolates_tenants_and_skips_declined(self) -> None:
+        from mem0_ext.intelligence import DreamingWorker, run_dream_cycle
+
+        text = "User prefers Indonesian responses without emojis."
+        alice_a = _support.memory("a-1", text, user_id="alice", metadata={"app_id": "app-1"})
+        bob_a = _support.memory("b-1", text, user_id="bob", metadata={"app_id": "app-1"})
+        # Cross-tenant identical memories must NOT produce a duplicate review.
+        stats = run_dream_cycle(self.store, [alice_a, bob_a], dry_run=False)
+        self.assertEqual(stats["duplicates_found"], 0)
+
+        alice_b = _support.memory("a-2", text, user_id="alice", metadata={"app_id": "app-1"})
+        stats2 = run_dream_cycle(self.store, [alice_a, alice_b], dry_run=False)
+        self.assertEqual(stats2["reviews_created"], 1)
+        rev = self.service.list_review()["results"][0]
+        self.service.decide_review(rev["id"], "decline", "tester")
+        # Declined duplicate pair must NOT be re-proposed on next cycle.
+        stats3 = run_dream_cycle(self.store, [alice_a, alice_b], dry_run=False)
+        self.assertEqual(stats3["reviews_created"], 0)
+
+        worker = DreamingWorker(lambda: [alice_a, alice_b], self.store)
+        worker.run_once(dry_run=True)
+        self.assertEqual(worker.status()["runs"], 0)
+        self.assertIsNone(worker.status()["last_run"])
 
 
 if __name__ == "__main__":

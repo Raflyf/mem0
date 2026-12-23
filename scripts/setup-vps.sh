@@ -67,6 +67,13 @@ fi
 # 3. Gateway virtualenv
 cp "$REPO_SRC/gateway/server.py" "$ROOT_DIR/server.py"
 cp "$REPO_SRC/gateway/requirements.txt" "$ROOT_DIR/requirements.txt"
+rm -rf "$ROOT_DIR/mem0_ext.tmp"
+cp -r "$REPO_SRC/gateway/mem0_ext" "$ROOT_DIR/mem0_ext.tmp"
+if [ -d "$ROOT_DIR/mem0_ext" ]; then
+  mv "$ROOT_DIR/mem0_ext" "$ROOT_DIR/mem0_ext.prev.$(date +%s)"
+fi
+mv "$ROOT_DIR/mem0_ext.tmp" "$ROOT_DIR/mem0_ext"
+install -d -o "$SERVICE_USER" -g "$SERVICE_USER" -m 700 /data/mem0/extensions "$ROOT_DIR/extensions"
 if [ ! -x "$ROOT_DIR/venv/bin/python" ]; then
   python3 -m venv "$ROOT_DIR/venv"
 fi
@@ -77,7 +84,7 @@ if [ ! -f "$ROOT_DIR/gateway.env" ]; then
   chmod 600 "$ROOT_DIR/gateway.env"
   log "created $ROOT_DIR/gateway.env (fill in secrets)"
 fi
-chown -R "$SERVICE_USER":"$SERVICE_USER" "$ROOT_DIR"
+chown -R "$SERVICE_USER":"$SERVICE_USER" "$ROOT_DIR/extensions" "$OFFICIAL_DIR/history"
 
 # 4. systemd unit
 cp "$REPO_SRC/deploy/mem0-server.service" /etc/systemd/system/mem0-server.service

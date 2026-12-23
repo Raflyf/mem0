@@ -98,6 +98,13 @@ def _split_words(text: str, max_chars: int, overlap: int) -> List[str]:
                 piece = word[i : i + max_chars]
                 chunks.append(piece)
             continue
+        if cur and len(word) > max_chars:
+            chunks.append(" ".join(cur))
+            cur = []
+            cur_len = 0
+            for i in range(0, len(word), max_chars):
+                chunks.append(word[i : i + max_chars])
+            continue
         cur.append(word)
         cur_len += add
     if cur:
@@ -185,7 +192,7 @@ def _split_blocks(text: str, max_chars: int, overlap: int) -> List[str]:
             continue
         if len(block) <= max_chars:
             units.append(block)
-        elif _FENCE_RE.match(block.splitlines()[0]) and "```" in block:
+        elif _FENCE_RE.match(block.splitlines()[0]):
             units.extend(_fence_wrapped_split(block, max_chars))
         else:
             units.extend(_split_words(block, max_chars, overlap))
@@ -230,6 +237,8 @@ def _markdown_sections(content: str) -> List[Tuple[str, str]]:
     cur_path: List[str] = []
     cur_lines: List[str] = []
     in_fence = False
+    fence_char = ""
+    fence_len = 0
 
     def flush() -> None:
         if cur_lines and "\n".join(cur_lines).strip():
@@ -239,7 +248,15 @@ def _markdown_sections(content: str) -> List[Tuple[str, str]]:
     for line in content.splitlines():
         fm = _FENCE_RE.match(line)
         if fm:
-            in_fence = not in_fence
+            token = fm.group(1)
+            if not in_fence:
+                in_fence = True
+                fence_char = token[0]
+                fence_len = len(token)
+            elif token[0] == fence_char and len(token) >= fence_len:
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
             cur_lines.append(line)
             continue
         hm = None if in_fence else _HEADING_RE.match(line)
@@ -282,7 +299,23 @@ def _code_chunks(content: str, max_chars: int, overlap: int) -> List[str]:
         if len(block) <= max_chars:
             units.append(block)
         else:
-            units.extend(_split_words(block, max_chars, overlap))
+            # Split oversized code blocks on line boundaries to preserve indentation.
+            cur_lines: List[str] = []
+            cur_len = 0
+            for ln in block.splitlines():
+                ln_add = len(ln) + (1 if cur_lines else 0)
+                if cur_lines and cur_len + ln_add > max_chars:
+                    units.append("\n".join(cur_lines))
+                    cur_lines = []
+                    cur_len = 0
+                if len(ln) > max_chars:
+                    for i in range(0, len(ln), max_chars):
+                        units.append(ln[i : i + max_chars])
+                else:
+                    cur_lines.append(ln)
+                    cur_len += ln_add
+            if cur_lines:
+                units.append("\n".join(cur_lines))
 
     chunks: List[str] = []
     cur_units: List[str] = []
@@ -304,7 +337,7 @@ def _code_chunks(content: str, max_chars: int, overlap: int) -> List[str]:
             if len(nxt) >= max_chars:
                 merged.append(nxt)
                 continue
-            room = min(overlap, max_chars - len(nxt))
+            room = min(overlap, max(0, max_chars - len(nxt) - 1))
             tail = merged[-1][-room:] if room > 0 else ""
             nl = tail.find("\n")
             if nl >= 0 and nl < len(tail) - 1:

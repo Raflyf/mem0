@@ -49,6 +49,21 @@ class ChunkerTests(unittest.TestCase):
         chunks, _ = chunk_text("   \n\n  ")
         self.assertEqual(chunks, [])
 
+    def test_tilde_fence_and_code_indentation_preserved(self) -> None:
+        md = "# Code\n\n~~~python\n" + "\n".join(f"    line_{i} = {i}" for i in range(40)) + "\n~~~\n"
+        chunks, _ = chunk_text(md, title="doc.md", max_chars=240, overlap=0)
+        self.assertTrue(all("~~~" in c.content for c in chunks))
+        code = "def big():\n" + "\n".join(f"    x_{i} = {i}" for i in range(30))
+        code_chunks, kind = chunk_text(code, title="main.py", max_chars=240, overlap=20)
+        self.assertEqual(kind, "code")
+        self.assertTrue(any("    x_5 = 5" in c.content for c in code_chunks))
+        self.assertTrue(all(len(c.content) <= 240 for c in code_chunks))
+
+    def test_oversized_word_with_overlap_respects_budget(self) -> None:
+        content = "intro " + ("A" * 500) + " outro"
+        chunks, _ = chunk_text(content, max_chars=220, overlap=30)
+        self.assertTrue(all(len(c.content) <= 220 for c in chunks))
+
 
 if __name__ == "__main__":
     unittest.main()

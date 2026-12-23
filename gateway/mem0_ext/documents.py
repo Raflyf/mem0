@@ -100,9 +100,10 @@ class DocumentService:
             clauses.append(f"{alias}.app_id = ?")
             params.append(str(app_id))
         if doc_ids:
-            marks = ",".join("?" for _ in doc_ids)
+            capped = [str(x) for x in list(doc_ids)[:200]]
+            marks = ",".join("?" for _ in capped)
             clauses.append(f"{alias}.doc_id IN ({marks})")
-            params.extend(str(x) for x in doc_ids)
+            params.extend(capped)
         return (" AND ".join(clauses) if clauses else "1=1"), params
 
     def _embedding_expr(self) -> str:
@@ -126,8 +127,14 @@ class DocumentService:
         if content is None and isinstance(body.get("content_base64"), str):
             import base64
 
+            b64_raw = body["content_base64"]
+            max_b64 = int(config.DOC_MAX_CHARS * 4 / 3) + 128
+            if len(b64_raw) > max_b64:
+                raise DocumentError(
+                    f"content_base64 is too large ({len(b64_raw)} bytes, max {max_b64})", 413
+                )
             try:
-                content = base64.b64decode(body["content_base64"], validate=True).decode(
+                content = base64.b64decode(b64_raw, validate=True).decode(
                     "utf-8", errors="strict"
                 )
             except Exception:
@@ -153,6 +160,7 @@ class DocumentService:
         if not user_id or not app_id:
             raise DocumentError("user_id and app_id must be non-empty", 400)
         doc_id = str(body.get("doc_id") or "").strip()
+        existing = None
         if doc_id:
             if not _DOC_ID_RE.match(doc_id):
                 raise DocumentError("doc_id contains invalid characters", 400)
@@ -210,46 +218,39 @@ class DocumentService:
             "ready_lexical" if embedded_count == 0 else "partial"
         )
 
-        created_at = (
-            existing.get("created_at")
-            if doc_id and "existing" in locals() and existing
-            else now_iso()
-        )
+        created_at = existing.get("created_at") if existing else now_iso()
         updated_at = now_iso()
         meta_json = jdump(metadata)
-        doc_exists = self.store.query_one(
-            "SELECT doc_id FROM {p}documents WHERE doc_id = ?", (doc_id,)
+        doc_exists = bool(existing)
+        is_pg_vec = self.store.is_postgres and self.store.embedding_sql_type.startswith("vector")
+        chunk_sql = (
+            "INSERT INTO {p}document_chunks "
+            "(id, doc_id, chunk_index, content, embedding, metadata, created_at) "
+            "VALUES (?, ?, ?, ?, ?::vector, ?, ?)"
+            if is_pg_vec
+            else "INSERT INTO {p}document_chunks "
+            "(id, doc_id, chunk_index, content, embedding, metadata, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)"
         )
-        embedding_ph = self._embedding_expr() if self.store.is_postgres and self.store.embedding_sql_type.startswith("vector") else "?"
-        # For non-vector Postgres or SQLite use plain placeholder.
-        if not self.store.is_postgres or not self.store.embedding_sql_type.startswith("vector"):
-            chunk_sql = (
-                "INSERT INTO {p}document_chunks "
-                "(id, doc_id, chunk_index, content, embedding, metadata, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?)"
+        old_chunk_ids: List[str] = []
+        if doc_exists:
+            old_rows = self.store.query(
+                "SELECT id FROM {p}document_chunks WHERE doc_id = ?", (doc_id,)
             )
-        else:
-            chunk_sql = (
-                "INSERT INTO {p}document_chunks "
-                "(id, doc_id, chunk_index, content, embedding, metadata, created_at) "
-                "VALUES (?, ?, ?, ?, %s::vector, ?, ?)".replace("%s", "?", 1)
-            )
-            # All placeholders become %s on Postgres; the explicit cast above
-            # is already in the SQL text, so only the fifth value is a vector.
-            chunk_sql = (
-                "INSERT INTO {p}document_chunks "
-                "(id, doc_id, chunk_index, content, embedding, metadata, created_at) "
-                "VALUES (?, ?, ?, ?, ?::vector, ?, ?)"
-            )
+            old_chunk_ids = [str(r["id"]) for r in old_rows if r.get("id")]
+        rows: List[Tuple[Any, ...]] = []
+        new_chunk_ids: List[str] = []
+        now = now_iso()
+        for idx, chunk in enumerate(chunks):
+            vec = embeddings[idx] if idx < len(embeddings) else None
+            val = _vec_literal(vec) if (vec and is_pg_vec) else (jdump(vec) if vec else None)
+            meta = {"type": detected_type, "title": title}
+            meta.update(chunk.metadata or {})
+            cid = new_id("chk")
+            new_chunk_ids.append(cid)
+            rows.append((cid, doc_id, chunk.index, chunk.content, val, jdump(meta), now))
         try:
-            if doc_exists:
-                self.store.execute("DELETE FROM {p}document_chunks WHERE doc_id = ?", (doc_id,))
-                self.store.execute(
-                    "UPDATE {p}documents SET user_id=?, app_id=?, title=?, source=?, mime_type=?, "
-                    "metadata=?, status=?, chunk_count=?, updated_at=? WHERE doc_id=?",
-                    (user_id, app_id, title, source, mime_type, meta_json, status, len(chunks), updated_at, doc_id),
-                )
-            else:
+            if not doc_exists:
                 created_at = now_iso()
                 self.store.execute(
                     "INSERT INTO {p}documents (doc_id, user_id, app_id, title, source, mime_type, "
@@ -257,30 +258,32 @@ class DocumentService:
                     "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (doc_id, user_id, app_id, title, source, mime_type, meta_json, status, len(chunks), created_at, updated_at),
                 )
-            rows: List[Tuple[Any, ...]] = []
-            now = now_iso()
-            for idx, chunk in enumerate(chunks):
-                vec = embeddings[idx] if idx < len(embeddings) else None
-                val = _vec_literal(vec) if (vec and self.store.is_postgres and self.store.embedding_sql_type.startswith("vector")) else (jdump(vec) if vec else None)
-                meta = {"type": detected_type, "title": title}
-                meta.update(chunk.metadata or {})
-                rows.append(
-                    (
-                        new_id("chk"),
-                        doc_id,
-                        chunk.index,
-                        chunk.content,
-                        val,
-                        jdump(meta),
-                        now,
-                    )
-                )
+            # Insert replacement chunks before removing old ones so a failed
+            # batch insert never leaves an existing document empty.
             self.store.executemany(chunk_sql, rows)
+            if doc_exists:
+                self.store.execute(
+                    "UPDATE {p}documents SET user_id=?, app_id=?, title=?, source=?, mime_type=?, "
+                    "metadata=?, status=?, chunk_count=?, updated_at=? WHERE doc_id=?",
+                    (user_id, app_id, title, source, mime_type, meta_json, status, len(chunks), updated_at, doc_id),
+                )
+                for start in range(0, len(old_chunk_ids), 200):
+                    batch_ids = old_chunk_ids[start : start + 200]
+                    marks = ",".join("?" for _ in batch_ids)
+                    self.store.execute(
+                        f"DELETE FROM {{p}}document_chunks WHERE doc_id = ? AND id IN ({marks})",
+                        (doc_id, *batch_ids),
+                    )
         except Exception:
-            # Clean up a half-written document if possible; re-raise.
             try:
+                for start in range(0, len(new_chunk_ids), 200):
+                    batch_ids = new_chunk_ids[start : start + 200]
+                    marks = ",".join("?" for _ in batch_ids)
+                    self.store.execute(
+                        f"DELETE FROM {{p}}document_chunks WHERE doc_id = ? AND id IN ({marks})",
+                        (doc_id, *batch_ids),
+                    )
                 if not doc_exists:
-                    self.store.execute("DELETE FROM {p}document_chunks WHERE doc_id = ?", (doc_id,))
                     self.store.execute("DELETE FROM {p}documents WHERE doc_id = ?", (doc_id,))
             except Exception:
                 pass
@@ -523,45 +526,31 @@ class DocumentService:
             vec_lit = _vec_literal(qvec)
             k = config.DOC_SEARCH_VECTOR_K
             rows = self.store.query(
-                base_select
-                + f"WHERE c.embedding IS NOT NULL AND {where} "
-                + "ORDER BY c.embedding <=> ?::vector LIMIT ?",
-                (*params, vec_lit, k),
+                "SELECT c.id, c.doc_id, c.chunk_index, c.content, c.metadata, c.created_at, "
+                "d.title, d.source, d.mime_type, d.user_id, d.app_id, d.metadata AS doc_metadata, "
+                "1 - (c.embedding <=> ?::vector) AS cosine "
+                "FROM {p}document_chunks c JOIN {p}documents d ON d.doc_id = c.doc_id "
+                f"WHERE c.embedding IS NOT NULL AND {where} "
+                "ORDER BY c.embedding <=> ?::vector LIMIT ?",
+                (vec_lit, *params, vec_lit, k),
             )
-            # Fetch cosine in a second lightweight query to keep SQL order
-            # simple and ensure the distance expression is available.
-            if rows:
-                ids = [r["id"] for r in rows]
-                marks = ",".join("?" for _ in ids)
-                scored = self.store.query(
-                    f"SELECT id, 1 - (embedding <=> ?::vector) AS cosine "
-                    f"FROM {{p}}document_chunks WHERE id IN ({marks})",
-                    (vec_lit, *ids),
-                )
-                cmap = {r["id"]: float(r.get("cosine") or 0.0) for r in scored}
-                for row in rows:
-                    row["cosine"] = cmap.get(row["id"], 0.0)
-                    candidates[row["id"]] = row
+            for row in rows:
+                row["cosine"] = float(row.get("cosine") or 0.0)
+                candidates[row["id"]] = row
         lex_k = config.DOC_SEARCH_LEXICAL_K
         lex_rows = self.store.query(
-            base_select
-            + f"WHERE to_tsvector('simple', c.content) @@ plainto_tsquery('simple', ?) AND {where} "
-            + "ORDER BY ts_rank_cd(to_tsvector('simple', c.content), plainto_tsquery('simple', ?)) DESC "
-            + "LIMIT ?",
-            (query, *params, query, lex_k),
+            "SELECT c.id, c.doc_id, c.chunk_index, c.content, c.metadata, c.created_at, "
+            "d.title, d.source, d.mime_type, d.user_id, d.app_id, d.metadata AS doc_metadata, "
+            "ts_rank_cd(to_tsvector('simple', c.content), plainto_tsquery('simple', ?)) AS lex "
+            "FROM {p}document_chunks c JOIN {p}documents d ON d.doc_id = c.doc_id "
+            f"WHERE to_tsvector('simple', c.content) @@ plainto_tsquery('simple', ?) AND {where} "
+            "ORDER BY lex DESC LIMIT ?",
+            (query, query, *params, lex_k),
         )
         if lex_rows:
-            ids = [r["id"] for r in lex_rows]
-            marks = ",".join("?" for _ in ids)
-            ranks = self.store.query(
-                f"SELECT id, ts_rank_cd(to_tsvector('simple', content), plainto_tsquery('simple', ?)) AS lex "
-                f"FROM {{p}}document_chunks WHERE id IN ({marks})",
-                (query, *ids),
-            )
-            rmap = {r["id"]: float(r.get("lex") or 0.0) for r in ranks}
-            max_lex = max([0.0, *rmap.values()])
+            max_lex = max([0.0, *(float(r.get("lex") or 0.0) for r in lex_rows)])
             for row in lex_rows:
-                lex_val = rmap.get(row["id"], 0.0)
+                lex_val = float(row.get("lex") or 0.0)
                 if row["id"] in candidates:
                     candidates[row["id"]]["lex"] = lex_val
                 else:
@@ -613,12 +602,12 @@ class DocumentService:
                     cos = max(0.0, _cosine(qvec, vec))
             lex_raw = 0.0
             if q_tokens:
-                text = (row.get("content") or "").lower()
-                if text:
-                    hits = 0
-                    for term in set(q_tokens):
-                        hits += text.count(term)
-                    lex_raw = hits / (len(text) ** 0.5 + 1.0)
+                content_str = row.get("content") or ""
+                doc_tokens = _tokens(content_str)
+                if doc_tokens:
+                    term_set = set(q_tokens)
+                    hits = sum(1 for tok in doc_tokens if tok in term_set)
+                    lex_raw = hits / (len(content_str) ** 0.5 + 1.0)
             scored.append((cos, lex_raw, 0.0, row))
         max_lex = max([item[1] for item in scored], default=0.0)
         default_threshold = 0.1 if qvec is not None else 0.01

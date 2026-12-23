@@ -115,6 +115,8 @@ class _PriorityEmbedQueue:
 
     def submit(self, priority: int, func: Callable[[], Any]) -> Tuple[Any, float, Dict[str, Any]]:
         self._ensure_worker()
+        if self._queue.qsize() >= 128:
+            raise _EmbedJobError(503, "Local embedder queue is full", "local_embedder_busy", "queue_full")
         job: Dict[str, Any] = {
             "event": threading.Event(),
             "func": func,
@@ -127,7 +129,9 @@ class _PriorityEmbedQueue:
             seq = self._seq
             self._seq += 1
         self._queue.put((priority, seq, job))
-        job["event"].wait()
+        wait_timeout = max(30.0, float(LOCAL_EMBED_TIMEOUT) + 30.0)
+        if not job["event"].wait(timeout=wait_timeout):
+            raise _EmbedJobError(504, "Local embedder timed out waiting in queue", "local_embedder_timeout", "queue_timeout")
         if job["error"] is not None:
             raise job["error"]
         meta = {
@@ -191,13 +195,21 @@ def _keyed_attempts(scope: str) -> List[int]:
 
 
 def _cool_key(index: int, scope: str, seconds: float = KEY_COOLDOWN_SECONDS) -> None:
+    now = time.monotonic()
     with _LOCK:
-        _KEY_COOLDOWN[(index, scope)] = time.monotonic() + seconds
+        if len(_KEY_COOLDOWN) > 256:
+            for k in [k for k, v in _KEY_COOLDOWN.items() if v <= now]:
+                _KEY_COOLDOWN.pop(k, None)
+        _KEY_COOLDOWN[(index, scope)] = now + seconds
 
 
 def _cool_model(model: str, seconds: float = MODEL_COOLDOWN_SECONDS) -> None:
+    now = time.monotonic()
     with _LOCK:
-        _MODEL_COOLDOWN[model] = time.monotonic() + seconds
+        if len(_MODEL_COOLDOWN) > 256:
+            for k in [k for k, v in _MODEL_COOLDOWN.items() if v <= now]:
+                _MODEL_COOLDOWN.pop(k, None)
+        _MODEL_COOLDOWN[model] = now + seconds
 
 
 def _model_chain(requested: str) -> List[str]:
@@ -365,13 +377,8 @@ def _proxy_chat(payload: Dict[str, Any]) -> JSONResponse:
 
     if client_error is not None:
         status, raw = client_error
-        try:
-            import json
-
-            content = json.loads(raw.decode("utf-8", "replace"))
-        except Exception:
-            content = {"error": {"message": _sanitize(raw.decode("utf-8", "replace")), "type": "upstream_error"}}
-        return JSONResponse(status_code=status, content=content)
+        msg = _sanitize(_upstream_error_summary(status, raw), 400)
+        return JSONResponse(status_code=status, content={"error": {"message": msg, "type": "upstream_error"}})
     return _all_failed("chat", attempts)
 
 
@@ -447,6 +454,10 @@ def _post_local_embed_batch(
             "local_embedder_error",
             "count_mismatch",
         )
+    items = sorted(
+        items,
+        key=lambda it: int(it.get("index") or 0) if isinstance(it, dict) and isinstance(it.get("index"), (int, float)) else 0,
+    )
     vectors: List[List[float]] = []
     for item in items:
         embedding = item.get("embedding") if isinstance(item, dict) else None
@@ -460,8 +471,8 @@ def _proxy_local_embeddings(payload: Dict[str, Any]) -> JSONResponse:
     raw_input = payload.get("input")
     if isinstance(raw_input, str):
         raw_items: List[str] = [raw_input]
-    elif isinstance(raw_input, list):
-        raw_items = [str(item) for item in raw_input]
+    elif isinstance(raw_input, list) and all(isinstance(item, str) for item in raw_input):
+        raw_items = list(raw_input)
     else:
         return JSONResponse(
             status_code=400,
@@ -636,12 +647,18 @@ def _proxy_embeddings(payload: Dict[str, Any]) -> JSONResponse:
         _log_attempt("embeddings", model, key_idx, attempt_no, status, elapsed, _sanitize(message, 140))
         attempts.append({"model": model, "key": key_idx, "status": status})
         if status in (400, 422) and "API key not valid" not in message and "API_KEY_INVALID" not in message:
-            return _pass_through(resp)
+            return JSONResponse(
+                status_code=status,
+                content={"error": {"message": _sanitize(message, 400), "type": "upstream_error"}},
+            )
         if status in (401, 403, 429) or "API key not valid" in message or "API_KEY_INVALID" in message:
             _cool_key(key_idx, "embeddings", KEY_COOLDOWN_SECONDS if status == 429 else 300)
             continue
         if status == 404:
-            return _pass_through(resp)
+            return JSONResponse(
+                status_code=status,
+                content={"error": {"message": _sanitize(message, 400), "type": "upstream_error"}},
+            )
         _cool_key(key_idx, "embeddings", 15)
 
     return _all_failed("embeddings", attempts)
@@ -656,7 +673,7 @@ def health() -> Dict[str, Any]:
         "models": CHAT_MODELS,
         "embed_model": LOCAL_EMBED_MODEL if LOCAL_EMBED_URL else EMBED_MODEL,
         "embed_backend": "local" if LOCAL_EMBED_URL else "gemini",
-        "embed_dims": LOCAL_EMBED_DIMS if LOCAL_EMBED_URL else 768,
+        "embed_dims": LOCAL_EMBED_DIMS if LOCAL_EMBED_URL else None,
         "embed_max_chars": LOCAL_EMBED_MAX_CHARS if LOCAL_EMBED_URL else None,
         "embed_long_threshold": LOCAL_EMBED_LONG_THRESHOLD if LOCAL_EMBED_URL else None,
         "embed_queue_pending": _EMBED_QUEUE.pending() if LOCAL_EMBED_URL else 0,

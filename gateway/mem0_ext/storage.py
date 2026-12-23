@@ -144,7 +144,13 @@ class _PgPool:
                         self._open -= 1
                     raise
             else:
-                conn = self._idle.get(timeout=8)
+                try:
+                    conn = self._idle.get(timeout=8)
+                except queue.Empty as exc:
+                    raise RuntimeError("Postgres connection pool exhausted") from exc
+        if getattr(conn, "closed", False) or getattr(conn, "broken", False):
+            self._discard(conn)
+            conn = self._new()
         try:
             yield conn
         except Exception:
@@ -325,14 +331,21 @@ class ExtensionStore:
                 LOG.warning("Postgres unavailable, using SQLite extension store: %s", self.db_error)
                 self._pg = None
         if self.dialect == "sqlite":
-            path = Path(self.sqlite_path)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            self._sqlite = sqlite3.connect(str(path), check_same_thread=False, timeout=10)
-            self._sqlite.row_factory = sqlite3.Row
-            self._sqlite.execute("PRAGMA journal_mode=WAL")
-            self._sqlite.execute("PRAGMA busy_timeout=5000")
-            self._sqlite.execute("PRAGMA foreign_keys=ON")
+            self._open_sqlite()
         self.init_schema()
+
+    def _open_sqlite(self) -> None:
+        path = Path(self.sqlite_path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self._sqlite = sqlite3.connect(str(path), check_same_thread=False, timeout=10)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+        self._sqlite.row_factory = sqlite3.Row
+        self._sqlite.execute("PRAGMA journal_mode=WAL")
+        self._sqlite.execute("PRAGMA busy_timeout=5000")
+        self._sqlite.execute("PRAGMA foreign_keys=ON")
 
     @property
     def is_postgres(self) -> bool:
@@ -382,16 +395,22 @@ class ExtensionStore:
                             )
                         except Exception as exc:  # pragma: no cover
                             LOG.warning("Could not create chunk HNSW index: %s", str(exc)[:160])
+                    try:
+                        conn.execute(
+                            f"CREATE INDEX IF NOT EXISTS mem0_ext_chunks_tsv_gin "
+                            f"ON {self._prefix()}document_chunks "
+                            f"USING gin (to_tsvector('simple', content))"
+                        )
+                    except Exception as exc:  # pragma: no cover
+                        LOG.warning("Could not create chunk FTS index: %s", str(exc)[:160])
             except Exception as exc:  # pragma: no cover
                 self.db_error = f"{type(exc).__name__}: {str(exc)[:220]}"
                 LOG.warning("Postgres extension schema init failed, falling back to SQLite: %s", self.db_error)
+                if self._pg is not None:
+                    self._pg.close()
                 self._pg = None
                 self.dialect = "sqlite"
-                path = Path(self.sqlite_path)
-                path.parent.mkdir(parents=True, exist_ok=True)
-                self._sqlite = sqlite3.connect(str(path), check_same_thread=False, timeout=10)
-                self._sqlite.row_factory = sqlite3.Row
-                self._sqlite.execute("PRAGMA journal_mode=WAL")
+                self._open_sqlite()
         if self.dialect == "sqlite":
             with self._lock:
                 for stmt in SCHEMA_TABLES:
@@ -456,6 +475,57 @@ class ExtensionStore:
         except Exception as exc:  # pragma: no cover - requires DB
             LOG.warning("Read-model query failed: %s", str(exc)[:200])
             raise
+
+    def similar_memory_pairs(
+        self,
+        ids: Sequence[str],
+        *,
+        threshold: float = 0.72,
+        limit: int = 900,
+    ) -> Optional[List[Tuple[str, str, float]]]:
+        """Return top embedding-similar memory pairs restricted to ``ids``.
+
+        Uses the pgvector ``vector`` column in ``public.memories``.  Returns
+        ``None`` when the query cannot run (not Postgres / SQL error) so the
+        caller can fall back to lexical similarity, and ``[]`` for a valid
+        query that found no pairs.
+        """
+        if not self.is_postgres or not ids:
+            return None
+        uuid_ids = []
+        for raw in ids:
+            try:
+                uuid.UUID(str(raw))
+                uuid_ids.append(str(raw))
+            except ValueError:
+                continue
+        if len(uuid_ids) < 2:
+            return []
+        try:
+            with self._pg.connection() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        WITH sel AS (
+                            SELECT id, vector
+                            FROM public.memories
+                            WHERE id = ANY(%s::uuid[]) AND vector IS NOT NULL
+                        )
+                        SELECT a.id::text, b.id::text,
+                               (1.0 - (a.vector <=> b.vector))::float8 AS sim
+                        FROM sel a
+                        JOIN sel b ON a.id < b.id
+                        WHERE (1.0 - (a.vector <=> b.vector)) >= %s
+                        ORDER BY sim DESC
+                        LIMIT %s
+                        """,
+                        (uuid_ids, float(threshold), int(limit)),
+                    )
+                    rows = cur.fetchall()
+            return [(str(r[0]), str(r[1]), float(r[2])) for r in rows]
+        except Exception as exc:  # pragma: no cover - requires DB + pgvector
+            LOG.warning("similar_memory_pairs failed: %s", str(exc)[:200])
+            return None
 
     def close(self) -> None:
         if self._pg is not None:
@@ -573,7 +643,6 @@ class EmbedderClient:
     def health(self) -> Dict[str, Any]:
         return {
             "configured": self.configured,
-            "url": self._endpoint() if self.configured else None,
             "model": self.model,
             "dims": self.dims,
         }

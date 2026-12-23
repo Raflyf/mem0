@@ -24,6 +24,7 @@ class KeyServiceTests(unittest.TestCase):
         self.assertTrue(principal["master"])
         self.assertTrue(has_scope(principal, "delete"))
         self.assertIsNone(self.service.authenticate("wrong-token"))
+        self.assertIsNone(self.service.authenticate("tokén-non-ascii"))
 
     def test_created_key_authenticates_and_never_leaks_hash(self) -> None:
         created = self.service.create_key(name="reader", scopes=["read"], user_id="rafly", app_id="project")

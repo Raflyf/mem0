@@ -10,6 +10,7 @@ import uuid
 from collections import Counter, defaultdict
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from urllib.parse import quote
 
 from . import config
 from .storage import ExtensionStore, jdump, jload, new_id, now_iso
@@ -140,7 +141,11 @@ class ContextService:
         )
         return self._row_to_entry(row) or {"text": "", "updated_at": None}
 
-    def set_org(self, text: str) -> Dict[str, Any]:
+    @staticmethod
+    def _scope_key(user_id: str, app_id: str) -> str:
+        return f"scope:{quote(user_id, safe='')}:{quote(app_id, safe='')}"
+
+    def set_org(self, text: str, *, actor: str = "context") -> Dict[str, Any]:
         value = self._validate(text)
         now = now_iso()
         self.store.execute(
@@ -149,16 +154,16 @@ class ContextService:
             "updated_at = excluded.updated_at",
             ("org", "org", None, None, value, now),
         )
-        audit(self.store, "context", "set_org", "org", {"chars": len(value)})
+        audit(self.store, actor, "set_org", "org", {"chars": len(value)})
         return {"text": value, "updated_at": now}
 
-    def set_scope(self, user_id: str, app_id: str, text: str) -> Dict[str, Any]:
+    def set_scope(self, user_id: str, app_id: str, text: str, *, actor: str = "context") -> Dict[str, Any]:
         user_id = str(user_id or "").strip()
         app_id = str(app_id or "").strip()
         if not user_id or not app_id:
             raise ValueError("user_id and app_id are required")
         value = self._validate(text)
-        key = f"scope:{user_id}:{app_id}"
+        key = self._scope_key(user_id, app_id)
         now = now_iso()
         self.store.execute(
             "INSERT INTO {p}context_entries (scope_key, kind, user_id, app_id, text, updated_at) "
@@ -166,22 +171,22 @@ class ContextService:
             "updated_at = excluded.updated_at",
             (key, "scope", user_id, app_id, value, now),
         )
-        audit(self.store, "context", "set_scope", key, {"chars": len(value)})
+        audit(self.store, actor, "set_scope", key, {"chars": len(value)})
         return {"user_id": user_id, "app_id": app_id, "text": value, "updated_at": now}
 
     def get_scope(self, user_id: str, app_id: str) -> Optional[Dict[str, Any]]:
         row = self.store.query_one(
             "SELECT text, updated_at FROM {p}context_entries WHERE scope_key = ?",
-            (f"scope:{user_id}:{app_id}",),
+            (self._scope_key(user_id, app_id),),
         )
         return self._row_to_entry(row)
 
-    def delete_scope(self, user_id: str, app_id: str) -> bool:
-        key = f"scope:{user_id}:{app_id}"
+    def delete_scope(self, user_id: str, app_id: str, *, actor: str = "context") -> bool:
+        key = self._scope_key(user_id, app_id)
         changed = self.store.execute(
             "DELETE FROM {p}context_entries WHERE scope_key = ?", (key,)
         )
-        audit(self.store, "context", "delete_scope", key, {})
+        audit(self.store, actor, "delete_scope", key, {})
         return changed > 0
 
     def list_all(self) -> Dict[str, Any]:
@@ -233,8 +238,14 @@ class ContextService:
         if len(merged) <= config.PROMPT_MAX_CHARS:
             return merged
         # Preserve org + scope; trim caller instructions first, then scope tail
-        # only as a last resort.
-        head = "\n\n".join(parts[:2]) if len(parts) > 1 else ""
+        # only as a last resort. Build head strictly from non-base parts so
+        # caller instructions are never duplicated when org is empty.
+        head_parts: List[str] = []
+        if org:
+            head_parts.append("## Organizational memory policy\n" + org)
+        if scope:
+            head_parts.append("## Project supporting context\n" + scope)
+        head = "\n\n".join(head_parts)
         if base:
             room = config.PROMPT_MAX_CHARS - len(head) - (2 if head else 0) - len("## Caller instructions\n")
             if room > 0:
@@ -264,7 +275,7 @@ def audit(store: ExtensionStore, actor: str, action: str, target: str, detail: A
             "INSERT INTO {p}audit_log (id, actor, action, target, detail, created_at) "
             "VALUES (?, ?, ?, ?, ?, ?)",
             (
-                new_id("aud")[:16],
+                new_id("aud"),
                 str(actor or "unknown")[:120],
                 str(action)[:80],
                 str(target or "")[:200],
@@ -354,7 +365,7 @@ def build_profile(
         if str(md.get("review_status") or "").lower() == "declined":
             continue
         exp = parse_dt(md.get("expiration_date") or item.get("expiration_date"))
-        if exp and exp.date() < now.date():
+        if exp and exp <= now:
             continue
         scoped.append(item)
 
@@ -375,7 +386,11 @@ def build_profile(
         if is_static:
             score = 0.0
             if section == "static":
-                score += 3.0 + float(md.get("profile_weight") or 0)
+                try:
+                    weight = float(md.get("profile_weight") or 0)
+                except (TypeError, ValueError):
+                    weight = 0.0
+                score += 3.0 + weight
             if kind == "decision":
                 score += 2.0
             if kind == "project_learning" and _PREFERENCE_RE.search(text):
@@ -431,7 +446,15 @@ def build_profile(
                 aid = str(_memory_scope(item, "app_id") or "unknown")
                 by_app[aid].append(item)
             entries: List[Dict[str, Any]] = []
-            for aid, group in by_app.items():
+            ordered_apps = sorted(
+                by_app.items(),
+                key=lambda kv: (
+                    max(str(x.get("updated_at") or x.get("created_at") or "") for x in kv[1]),
+                    len(kv[1]),
+                ),
+                reverse=True,
+            )
+            for aid, group in ordered_apps:
                 group.sort(
                     key=lambda x: (
                         str((x.get("metadata") or {}).get("kind") or "") == "decision",
@@ -761,9 +784,11 @@ class RelationService:
     def hidden_memory_ids(self) -> Set[str]:
         hidden: Set[str] = set()
         if config.HIDE_SUPERSEDED:
+            # Only confirmed updates/duplicates hide memories so unreviewed
+            # lexical heuristics never silently cause forgetting.
             rows = self.store.query(
                 "SELECT dst_id FROM {p}relations WHERE relation IN ('updates','duplicate') "
-                "AND status IN ('suggested','confirmed')"
+                "AND status = 'confirmed'"
             )
             hidden.update(str(r["dst_id"]) for r in rows if r.get("dst_id"))
         declined = self.store.query(
@@ -777,7 +802,7 @@ class RelationService:
         action = action.strip().lower()
         mapping = {"approve": "confirmed", "confirm": "confirmed", "decline": "declined", "undo": "suggested"}
         if action not in mapping:
-            raise ValueError("action must be confirm|decline|undo")
+            raise ValueError("action must be approve|confirm|decline|undo")
         status = mapping[action]
         rel = self.store.query_one("SELECT * FROM {p}relations WHERE id = ?", (relation_id,))
         if not rel:
@@ -857,16 +882,6 @@ class RelationService:
                         create_review=False,
                         old_text=str(payload.get("old_text") or ""),
                         new_text=str(payload.get("new_text") or ""),
-                    )
-                if action == "undo" and row.get("relation_id"):
-                    self.store.execute(
-                        "UPDATE {p}relations SET status = 'suggested', decided_at = NULL WHERE id = ?",
-                        (row.get("relation_id"),),
-                    )
-                if action == "decline" and row.get("relation_id"):
-                    self.store.execute(
-                        "UPDATE {p}relations SET status = 'declined', decided_at = ? WHERE id = ?",
-                        (now_iso(), row.get("relation_id")),
                     )
                 if rel is not None:
                     self.store.execute(
@@ -956,6 +971,14 @@ class RelationService:
         row["candidates"] = jload(row.get("candidates"), []) or []
         return row
 
+    def claim_forget_preview(self, token: str) -> bool:
+        """Atomically mark an unused preview token as consumed."""
+        changed = self.store.execute(
+            "UPDATE {p}forget_previews SET used_at = ? WHERE token = ? AND used_at IS NULL",
+            (now_iso(), token),
+        )
+        return changed == 1
+
     def mark_forget_preview_used(self, token: str) -> None:
         self.store.execute(
             "UPDATE {p}forget_previews SET used_at = ? WHERE token = ?", (now_iso(), token)
@@ -984,9 +1007,11 @@ def create_relation_review(store: ExtensionStore, kind: str, payload: Dict[str, 
 # Dreaming / consolidation worker (opt-in, suggestions only, never destructive)
 # ---------------------------------------------------------------------------
 
-def _pending_duplicate_pairs(store: ExtensionStore) -> Set[Tuple[str, str]]:
+def _seen_duplicate_pairs(store: ExtensionStore) -> Set[Tuple[str, str]]:
+    """Return pairs already queued, approved, or declined so reviews never loop."""
     rows = store.query(
-        "SELECT payload FROM {p}review_queue WHERE kind = 'duplicate' AND status = 'pending'"
+        "SELECT payload FROM {p}review_queue WHERE kind = 'duplicate' "
+        "AND status IN ('pending', 'approved', 'declined')"
     )
     pairs: Set[Tuple[str, str]] = set()
     for row in rows:
@@ -1002,6 +1027,7 @@ def run_dream_cycle(
     items: Sequence[Dict[str, Any]],
     *,
     dry_run: bool = False,
+    hidden_ids: Optional[Set[str]] = None,
     max_reviews: int = config.DREAMING_MAX_REVIEWS,
     dup_threshold: float = config.DREAMING_DUP_THRESHOLD,
     session_days: int = config.DREAMING_SESSION_DAYS,
@@ -1017,59 +1043,84 @@ def run_dream_cycle(
     }
     max_reviews = max(1, int(max_reviews or 25))
     created = 0
-    pending_pairs = _pending_duplicate_pairs(store)
-    visible = [
-        it for it in items
-        if it.get("id") and _memory_text(it) and len(_memory_text(it)) >= 60
-    ]
-    visible.sort(key=lambda x: str(x.get("created_at") or ""), reverse=True)
-    visible = visible[:400]
+    hidden = hidden_ids or set()
+    now_dt = datetime.now(timezone.utc)
+    seen_pairs = _seen_duplicate_pairs(store)
+
+    active_items: List[Dict[str, Any]] = []
+    for it in items:
+        mid = str(it.get("id") or "")
+        if not mid or mid in hidden:
+            continue
+        md = it.get("metadata") if isinstance(it.get("metadata"), dict) else {}
+        if str(md.get("review_status") or "").lower() == "declined":
+            continue
+        exp = parse_dt(md.get("expiration_date") or it.get("expiration_date"))
+        if exp and exp <= now_dt:
+            continue
+        active_items.append(it)
+
+    # Compare only within the same (user_id, app_id) scope so dreaming never
+    # leaks or merges memories across tenants.
+    by_scope: Dict[Tuple[str, str], List[Dict[str, Any]]] = defaultdict(list)
+    for it in active_items:
+        text = _memory_text(it)
+        if len(text) < 24:
+            continue
+        md = it.get("metadata") if isinstance(it.get("metadata"), dict) else {}
+        user = _memory_scope(it, "user_id") or ""
+        app = str(md.get("app_id") or it.get("app_id") or "")
+        by_scope[(user, app)].append(it)
+
     dup_seen: Set[Tuple[str, str]] = set()
-    for i, a in enumerate(visible):
-        ta = _memory_text(a)
-        for b in visible[i + 1 :]:
-            tb = _memory_text(b)
-            if abs(len(ta) - len(tb)) > max(len(ta), len(tb)) * 0.65:
-                continue
-            sim = shingle_jaccard(ta, tb)
-            if sim < dup_threshold:
-                continue
-            id_a, id_b = str(a.get("id")), str(b.get("id"))
-            pair = tuple(sorted((id_a, id_b)))
-            if pair in pending_pairs or pair in dup_seen:
-                continue
-            # Canonical direction: newer memory points at older memory.
-            newer, older = (a, b) if str(a.get("created_at") or "") >= str(b.get("created_at") or "") else (b, a)
-            dup_seen.add(pair)
-            stats["duplicates_found"] += 1
-            if created >= max_reviews:
-                stats["truncated"] = True
-                continue
-            if not dry_run:
-                create_relation_review(
-                    store,
-                    "duplicate",
-                    {
-                        "memory_ids": [newer.get("id"), older.get("id")],
-                        "suggested_relation": "duplicate",
-                        "similarity": round(sim, 4),
-                        "new_text": _clip(_memory_text(newer), 240),
-                        "old_text": _clip(_memory_text(older), 240),
-                        "action_hint": "approve hides the older record from default search (soft supersede); decline keeps both",
-                    },
-                    memory_id=str(older.get("id")),
-                )
-                created += 1
-                stats["reviews_created"] += 1
+    for (_user, _app), scope_items in by_scope.items():
+        scope_items.sort(key=lambda x: str(x.get("created_at") or ""), reverse=True)
+        visible = scope_items[:400]
+        for i, a in enumerate(visible):
+            ta = _memory_text(a)
+            for b in visible[i + 1 :]:
+                tb = _memory_text(b)
+                if abs(len(ta) - len(tb)) > max(len(ta), len(tb)) * 0.72:
+                    continue
+                sim = shingle_jaccard(ta, tb)
+                if sim < dup_threshold:
+                    continue
+                id_a, id_b = str(a.get("id")), str(b.get("id"))
+                pair = tuple(sorted((id_a, id_b)))
+                if pair in seen_pairs or pair in dup_seen:
+                    continue
+                newer, older = (a, b) if str(a.get("created_at") or "") >= str(b.get("created_at") or "") else (b, a)
+                dup_seen.add(pair)
+                stats["duplicates_found"] += 1
+                if created >= max_reviews:
+                    stats["truncated"] = True
+                    continue
+                if not dry_run:
+                    create_relation_review(
+                        store,
+                        "duplicate",
+                        {
+                            "memory_ids": [newer.get("id"), older.get("id")],
+                            "suggested_relation": "duplicate",
+                            "similarity": round(sim, 4),
+                            "new_text": _clip(_memory_text(newer), 240),
+                            "old_text": _clip(_memory_text(older), 240),
+                            "action_hint": "approve hides the older record from default search (soft supersede); decline keeps both",
+                        },
+                        memory_id=str(older.get("id")),
+                    )
+                    created += 1
+                    stats["reviews_created"] += 1
     # Stale session summaries -> expiry suggestion (never auto-applied).
     existing_expiry: Set[str] = set()
     for row in store.query(
-        "SELECT payload FROM {p}review_queue WHERE kind = 'expiry' AND status = 'pending'"
+        "SELECT payload FROM {p}review_queue WHERE kind = 'expiry' "
+        "AND status IN ('pending', 'approved', 'declined')"
     ):
         payload = jload(row.get("payload"), {}) or {}
         if isinstance(payload, dict) and payload.get("memory_id"):
             existing_expiry.add(str(payload["memory_id"]))
-    for item in items:
+    for item in active_items:
         md = item.get("metadata") if isinstance(item.get("metadata"), dict) else {}
         if str(md.get("kind") or "") != "session_summary":
             continue
@@ -1153,9 +1204,15 @@ def run_dream_cycle(
 class DreamingWorker:
     """Single daemon thread; disabled unless MEM0_DREAMING_ENABLED=true."""
 
-    def __init__(self, read_cb: Callable[[], List[Dict[str, Any]]], store: ExtensionStore):
+    def __init__(
+        self,
+        read_cb: Callable[[], List[Dict[str, Any]]],
+        store: ExtensionStore,
+        hidden_ids_cb: Optional[Callable[[], Set[str]]] = None,
+    ):
         self.read_cb = read_cb
         self.store = store
+        self.hidden_ids_cb = hidden_ids_cb
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
@@ -1171,8 +1228,10 @@ class DreamingWorker:
         self._thread = threading.Thread(target=self._loop, name="mem0-dreaming", daemon=True)
         self._thread.start()
 
-    def stop(self) -> None:
+    def stop(self, timeout: float = 3.0) -> None:
         self._stop.set()
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=timeout)
 
     def _loop(self) -> None:
         while not self._stop.wait(config.DREAMING_INTERVAL):
@@ -1185,26 +1244,27 @@ class DreamingWorker:
         with self._lock:
             try:
                 items = self.read_cb()
-                stats = run_dream_cycle(self.store, items, dry_run=dry_run)
-                self.runs += 1
-                self.last_run = now_iso()
-                self.last_stats = stats
-                self.last_error = None
+                hidden = self.hidden_ids_cb() if self.hidden_ids_cb is not None else set()
+                stats = run_dream_cycle(self.store, items, dry_run=dry_run, hidden_ids=hidden)
+                if not dry_run:
+                    self.runs += 1
+                    self.last_run = now_iso()
+                    self.last_stats = stats
+                    self.last_error = None
                 return stats
             except Exception as exc:
                 self.last_error = f"{type(exc).__name__}: {str(exc)[:200]}"
                 raise
-            finally:
-                self.last_run = self.last_run or now_iso()
 
     def status(self) -> Dict[str, Any]:
-        return {
-            "enabled": config.DREAMING_ENABLED,
-            "interval_seconds": config.DREAMING_INTERVAL,
-            "running": bool(self._thread and self._thread.is_alive()),
-            "runs": self.runs,
-            "last_run": self.last_run,
-            "last_error": self.last_error,
-            "last_stats": self.last_stats,
-            "max_reviews_per_cycle": config.DREAMING_MAX_REVIEWS,
-        }
+        with self._lock:
+            return {
+                "enabled": config.DREAMING_ENABLED,
+                "interval_seconds": config.DREAMING_INTERVAL,
+                "running": bool(self._thread and self._thread.is_alive()),
+                "runs": self.runs,
+                "last_run": self.last_run,
+                "last_error": self.last_error,
+                "last_stats": dict(self.last_stats),
+                "max_reviews_per_cycle": config.DREAMING_MAX_REVIEWS,
+            }
