@@ -402,7 +402,7 @@ pub fn memories(app: &mut App, ui: &mut Ui) {
         );
         sort_memories(&mut items, app.mem_sort);
         let total = items.len();
-        let pages = ((total + PAGE_SIZE - 1) / PAGE_SIZE).max(1);
+        let pages = total.div_ceil(PAGE_SIZE).max(1);
         if app.mem_page >= pages {
             app.mem_page = pages - 1;
         }
@@ -504,7 +504,7 @@ pub fn memory_drawer(app: &mut App, ui: &mut Ui) {
         Pos2::new(head.right() - 38.0, head.top() + 11.0),
         Vec2::new(26.0, 26.0),
     );
-    let close = ui.interact(close_rect, ui.id().with("drawer_close_mem"), Sense::click());
+    let close = ui.interact(close_rect, ui.scope_id().with("drawer_close_mem"), Sense::click());
     let cp = ui.painter_at(close_rect);
     if close.hovered() {
         cp.rect_filled(close_rect, CornerRadius::same(4), col_card_hi());

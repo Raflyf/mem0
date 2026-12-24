@@ -143,7 +143,7 @@ pub fn chip(ui: &mut Ui, text: &str, color: Color32, filled: bool) {
     if filled {
         let t = anim_bool(
             ui.ctx(),
-            ui.id().with(("chip", text, color.to_array())),
+            ui.scope_id().with(("chip", text, color.to_array())),
             true,
             0.18,
         );
@@ -250,20 +250,6 @@ pub fn ghost_button(ui: &mut Ui, label: &str, active: bool) -> Response {
     resp
 }
 
-/// Horizontal segmented control. Returns the newly selected index if changed.
-pub fn segmented(ui: &mut Ui, options: &[&str], current: usize) -> Option<usize> {
-    let mut clicked = None;
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        for (i, opt) in options.iter().enumerate() {
-            if ghost_button(ui, opt, i == current).clicked() {
-                clicked = Some(i);
-            }
-        }
-    });
-    clicked
-}
-
 /// End cap of a card: thin hairline.
 pub fn hairline(ui: &mut Ui) {
     let w = ui.available_width();
@@ -273,11 +259,6 @@ pub fn hairline(ui: &mut Ui) {
         rect.center().y,
         Stroke::new(1.0, col_rule_soft()),
     );
-}
-
-pub fn divider_label(ui: &mut Ui, text: &str) {
-    ui.add_space(2.0);
-    ui.label(mono(text.to_uppercase(), 7.8, col_faint()));
 }
 
 pub fn kv_row(ui: &mut Ui, key: &str, value: &str) {
@@ -300,10 +281,4 @@ pub fn kv_row(ui: &mut Ui, key: &str, value: &str) {
         mono_id(9.6),
         col_text(),
     );
-}
-
-pub fn ensure_visible_selected(ui: &mut Ui, selected: bool) {
-    if selected {
-        ui.scroll_to_cursor(Some(Align::Center));
-    }
 }

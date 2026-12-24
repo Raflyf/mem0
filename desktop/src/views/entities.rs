@@ -50,7 +50,7 @@ fn entities_index(app: &mut App, ui: &mut Ui) {
                 )
             })
             .collect();
-        counts.sort_by(|a, b| b.1.cmp(&a.1));
+        counts.sort_by_key(|a| std::cmp::Reverse(a.1));
         let total_ent = app.snap.entities.len().max(1);
         card().show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -129,7 +129,7 @@ fn entities_index(app: &mut App, ui: &mut Ui) {
         let mut items = filter_entities(&app.snap.entities, &app.ent_search, &app.ent_kind);
         sort_entities(&mut items, app.ent_sort);
         let total = items.len();
-        let pages = ((total + PAGE_SIZE - 1) / PAGE_SIZE).max(1);
+        let pages = total.div_ceil(PAGE_SIZE).max(1);
         if app.ent_page >= pages {
             app.ent_page = pages - 1;
         }
@@ -230,7 +230,7 @@ pub fn entity_drawer(app: &mut App, ui: &mut Ui) {
         Pos2::new(head.right() - 38.0, head.top() + 11.0),
         Vec2::new(26.0, 26.0),
     );
-    let close = ui.interact(close_rect, ui.id().with("drawer_close_ent"), Sense::click());
+    let close = ui.interact(close_rect, ui.scope_id().with("drawer_close_ent"), Sense::click());
     let cp = ui.painter_at(close_rect);
     if close.hovered() {
         cp.rect_filled(close_rect, CornerRadius::same(4), col_card_hi());

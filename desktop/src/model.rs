@@ -2,14 +2,16 @@ use chrono::{DateTime, Local};
 use serde::Deserialize;
 use serde_json::Value;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Conn {
+    #[default]
     Unknown,
     Online,
     AuthError,
     Offline,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct ReadModelHealth {
     #[serde(default)]
@@ -20,6 +22,7 @@ pub struct ReadModelHealth {
     pub has_error: bool,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct StorageHealth {
     #[serde(default)]
@@ -30,6 +33,7 @@ pub struct StorageHealth {
     pub has_error: bool,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct DreamingStatus {
     #[serde(default)]
@@ -48,6 +52,7 @@ pub struct DreamingStatus {
     pub max_reviews_per_cycle: u64,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct Health {
     #[serde(default)]
@@ -78,6 +83,7 @@ pub struct Facet {
     pub count: u64,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct Stats {
     #[serde(default)]
@@ -197,6 +203,7 @@ pub struct EntityPage {
     pub next: Option<u64>,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct VpsMachine {
     #[serde(default)]
@@ -241,6 +248,7 @@ pub struct Snapshot {
 // review queue). All read-only except review decisions.
 // ---------------------------------------------------------------------------
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct ProfileItem {
     #[serde(default)]
@@ -281,6 +289,7 @@ pub struct ProfileBody {
     pub stats: ProfileStats,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct ProfileResponse {
     #[serde(default)]
@@ -289,6 +298,7 @@ pub struct ProfileResponse {
     pub generated_at: Option<String>,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct ContextEntry {
     #[serde(default)]
@@ -311,6 +321,7 @@ pub struct ContextResponse {
     pub max_chars: u64,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct DocumentItem {
     #[serde(default)]
@@ -337,6 +348,7 @@ pub struct DocumentPage {
     pub total: u64,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct RelationItem {
     #[serde(default)]
@@ -365,6 +377,7 @@ pub struct RelationPage {
     pub total: u64,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct ReviewItem {
     #[serde(default)]
@@ -391,6 +404,7 @@ pub struct ReviewPage {
     pub total: u64,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct AccessKeyItem {
     #[serde(default)]
@@ -419,6 +433,7 @@ pub struct AccessKeyList {
     pub results: Vec<AccessKeyItem>,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct CreatedAccessKey {
     #[serde(default)]
@@ -431,6 +446,7 @@ pub struct CreatedAccessKey {
     pub scopes: Vec<String>,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct AuditItem {
     #[serde(default)]
@@ -465,6 +481,7 @@ pub struct MemoryHistoryItem {
     pub created_at: Option<String>,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct MemoryRelationItem {
     #[serde(default)]
@@ -487,6 +504,7 @@ pub struct MemoryRelationsResp {
     pub relations: Vec<MemoryRelationItem>,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct ForgetCandidate {
     #[serde(default)]
@@ -501,6 +519,7 @@ pub struct ForgetCandidate {
     pub app_id: Option<String>,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct ForgetPreview {
     #[serde(default)]
@@ -527,6 +546,7 @@ pub struct MemoryValidity {
     pub is_current: bool,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct CoreMemoryBlock {
     #[serde(default)]
@@ -551,6 +571,7 @@ pub struct CoreMemoryList {
     pub max_total_chars: u64,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct ReflectObservation {
     #[serde(default)]
@@ -612,6 +633,7 @@ pub struct GraphNode {
     pub degree: u32,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct GraphEdge {
     #[serde(default)]
@@ -630,6 +652,7 @@ pub struct GraphEdge {
     pub implicit: bool,
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct GraphResponse {
     #[serde(default)]
@@ -726,17 +749,11 @@ impl ReviewItem {
     }
 }
 
-impl Default for Conn {
-    fn default() -> Self {
-        Conn::Unknown
-    }
-}
-
 pub fn fmt_count(n: u64) -> String {
     let raw = n.to_string();
     let mut out = String::with_capacity(raw.len() + raw.len() / 3);
     for (i, ch) in raw.chars().enumerate() {
-        if i > 0 && (raw.len() - i) % 3 == 0 {
+        if i > 0 && (raw.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(ch);
@@ -835,23 +852,6 @@ pub fn metadata_pretty(memory: &Memory) -> String {
     serde_json::to_string_pretty(&memory.metadata).unwrap_or_else(|_| "{}".to_string())
 }
 
-pub fn short_text(text: &str, max_chars: usize) -> String {
-    let clean = text.replace(['\r', '\n'], " ");
-    let trimmed = clean.trim();
-    let mut out = String::with_capacity(max_chars.min(trimmed.len()) + 1);
-    let mut chars = trimmed.chars();
-    for _ in 0..max_chars {
-        match chars.next() {
-            Some(ch) => out.push(ch),
-            None => return out,
-        }
-    }
-    if chars.next().is_some() {
-        out.push_str("...");
-    }
-    out
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemSort {
     Newest,
@@ -925,15 +925,11 @@ pub fn filter_memories<'a>(
 
 pub fn sort_memories(items: &mut [&Memory], sort: MemSort) {
     match sort {
-        MemSort::Newest => items.sort_by(|a, b| {
-            ts_millis(b.created_at.as_deref()).cmp(&ts_millis(a.created_at.as_deref()))
-        }),
-        MemSort::Oldest => items.sort_by(|a, b| {
-            ts_millis(a.created_at.as_deref()).cmp(&ts_millis(b.created_at.as_deref()))
-        }),
-        MemSort::Longest => items.sort_by(|a, b| b.memory.len().cmp(&a.memory.len())),
-        MemSort::Shortest => items.sort_by(|a, b| a.memory.len().cmp(&b.memory.len())),
-        MemSort::Az => items.sort_by(|a, b| a.memory.to_lowercase().cmp(&b.memory.to_lowercase())),
+        MemSort::Newest => items.sort_by_key(|a| std::cmp::Reverse(ts_millis(a.created_at.as_deref()))),
+        MemSort::Oldest => items.sort_by_key(|a| ts_millis(a.created_at.as_deref())),
+        MemSort::Longest => items.sort_by_key(|a| std::cmp::Reverse(a.memory.len())),
+        MemSort::Shortest => items.sort_by_key(|a| a.memory.len()),
+        MemSort::Az => items.sort_by_key(|a| a.memory.to_lowercase()),
     }
 }
 
@@ -1087,7 +1083,7 @@ pub fn facet_options(facets: &[Facet], memories: &[Memory], field: &str) -> Vec<
             }
         }
     }
-    values.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+    values.sort_by_key(|a| a.to_lowercase());
     values.dedup();
     values
 }

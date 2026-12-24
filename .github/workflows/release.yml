@@ -57,6 +57,9 @@ jobs:
           python -m pip install --quiet -r gateway/requirements.txt pytest
           python -m pytest gateway/tests -q
 
+      - name: Lint desktop with clippy
+        run: cargo clippy --locked --manifest-path desktop/Cargo.toml --all-targets -- -D warnings
+
       - name: Run desktop tests
         run: cargo test --locked --manifest-path desktop/Cargo.toml
 

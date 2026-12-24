@@ -754,22 +754,6 @@ pub fn ease_out_cubic(t: f32) -> f32 {
     1.0 - (1.0 - t).powi(3)
 }
 
-pub fn panel_frame(fill: Color32) -> egui::Frame {
-    egui::Frame::new()
-        .fill(fill)
-        .stroke(Stroke::new(1.0, col_rule()))
-        .corner_radius(CornerRadius::same(7))
-        .inner_margin(egui::Margin::same(16))
-}
-
-/// Horizontal hairline spanning the current ui width.
-pub fn rule(ui: &mut Ui, color: Color32) {
-    let w = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 1.0), egui::Sense::hover());
-    ui.painter()
-        .hline(rect.x_range(), rect.center().y, Stroke::new(1.0, color));
-}
-
 /// Rough character budget for a proportional label of `size`.
 pub fn fit_chars(px: f32, size: f32) -> usize {
     // 0.62em is a safe average for the mono/display faces used here; the old
@@ -938,32 +922,6 @@ pub fn nav_icon(p: &Painter, center: Pos2, kind: u8, color: Color32) {
     }
 }
 
-/// Small painted button used across the app.
-pub fn text_button(ui: &mut Ui, label: &str, color: Color32) -> egui::Response {
-    let sizing = ui
-        .painter()
-        .layout_no_wrap(label.to_string(), mono_id(9.5), col_text());
-    let size = Vec2::new(sizing.size().x + 18.0, 28.0);
-    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
-    let t = anim_bool(ui.ctx(), resp.id.with("hover"), resp.hovered(), 0.12);
-    let p = ui.painter_at(rect);
-    let text_color = lerp_color(col_text(), color, t);
-    let galley = p.layout_no_wrap(label.to_string(), mono_id(9.5), text_color);
-    p.rect_filled(
-        rect,
-        CornerRadius::same(5),
-        lerp_color(col_card(), col_card_hi(), t),
-    );
-    p.rect_stroke(
-        rect,
-        CornerRadius::same(5),
-        Stroke::new(1.0, lerp_color(col_rule(), color, t)),
-        egui::StrokeKind::Inside,
-    );
-    p.galley(rect.center() - galley.size() / 2.0, galley, text_color);
-    resp
-}
-
 pub fn primary_button(ui: &mut Ui, label: &str) -> egui::Response {
     let galley = ui
         .painter()
@@ -986,34 +944,6 @@ pub fn primary_button(ui: &mut Ui, label: &str) -> egui::Response {
     fill = lerp_color(fill, Color32::BLACK, press_t * 0.12);
     p.rect_filled(draw_rect, CornerRadius::same(6), fill);
     p.galley(draw_rect.center() - galley.size() / 2.0, galley, col_on_accent());
-    resp
-}
-
-pub fn switch(ui: &mut Ui, on: bool) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(32.0, 18.0), egui::Sense::click());
-    let t = anim_bool(ui.ctx(), resp.id.with("switch"), on, 0.18);
-    let p = ui.painter_at(rect);
-    let track = Rect::from_center_size(rect.center(), Vec2::new(30.0, 16.0));
-    p.rect_filled(track, CornerRadius::same(8), col_card());
-    if t > 0.01 {
-        p.rect_filled(
-            track,
-            CornerRadius::same(8),
-            tint(col_accent(), (62.0 * t) as u8),
-        );
-    }
-    p.rect_stroke(
-        track,
-        CornerRadius::same(8),
-        Stroke::new(1.0, lerp_color(col_rule(), col_accent_dim(), t)),
-        egui::StrokeKind::Inside,
-    );
-    let knob_x = track.left() + 8.0 + (track.width() - 16.0) * t;
-    p.circle_filled(
-        Pos2::new(knob_x, track.center().y),
-        4.6,
-        lerp_color(col_dim(), col_accent(), t),
-    );
     resp
 }
 

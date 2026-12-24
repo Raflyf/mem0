@@ -94,12 +94,14 @@ Linux VPS
 
 ```text
 .
+├── CHANGELOG.md                Side-by-side desktop/gateway version matrix and release checklist
 ├── deploy/                     Docker Compose stack, Dockerfile, systemd unit, env template
 ├── desktop/                    Native Rust/egui monitor (Windows x64 primary target)
 │   ├── build.rs                Embeds the branded .ico + VERSIONINFO into the EXE
 │   ├── Cargo.toml              mem0-monitor 0.1.7 (eframe 0.38, clipboard + links features)
 │   └── src/                    api, ambient, config, graph, model, theme, update, widgets, app, views/
-├── gateway/                    Compatibility gateway (server.py), mem0_ext/, tests/, LLM proxy, env template
+├── gateway/                    Compatibility gateway (server.py), mem0_ext/ (ext v1.2.0), tests/, LLM proxy, env template
+│   └── tests/                  Unit tests, cross-harness contract tests, and live bench_accuracy.py
 ├── packaging/
 │   ├── assets/                 Icon generator + generated mem0.ico / mem0.png
 │   └── wix/                    WiX v5 installer source, license, branded BMP assets
@@ -190,6 +192,11 @@ MEM0_EMBED_URL=http://127.0.0.1:8011
 MEM0_EMBED_DIMS=768
 MEM0_READ_CACHE_TTL=20
 MEM0_DREAMING_ENABLED=false
+# ext v1.2.0 accuracy & scope guards (defaults shown)
+MEM0_HYBRID_MEMORY_SEARCH=true
+MEM0_EXPAND_WORKSPACE_APP=false
+MEM0_NORMALIZE_MEMORY_KIND=true
+MEM0_VERSION_FRESHNESS=true
 ```
 
 `MEM0_DB_DSN` is optional: without it the gateway still boots and falls back to the
@@ -229,9 +236,18 @@ All `/v1/*`, `/v2/*` and `/v3/*` routes require `Authorization: Bearer <key>`, `
 | `GET /v1/relations/`, `GET /v1/memories/{id}/relations/`, `POST /v1/relations/{id}/review/` | Relation suggestions (`updates`, `duplicate`, `extends`, `derives`, `linked`) and review decisions |
 | `GET /v1/review/`, `POST /v1/review/{id}/` | Review queue for relation and duplicate suggestions |
 | `POST /v1/forget/preview/` (dry run), `POST /v1/forget/execute/` | Two-step semantic forget: preview returns candidate ids in a token; execution atomically claims the token, requires `confirm: true` and deletes only previewed ids |
+| `GET /v1/memories/{id}/validity/` | Bi-temporal validity record (`valid_from`, `valid_until`, `superseded_by`, `is_current`) for a memory |
+| `GET /v1/core/`, `GET/PUT/DELETE /v1/core/{block}/` | Bounded self-editable Core Memory blocks (`user_id`, optional `app_id`; `DELETE` requires `delete` scope) |
+| `GET/POST /v1/reflect/` | Deterministic observation clustering across recurring learnings/errors (0 LLM calls) |
 | `GET /v1/graph/`, `GET /v1/audit/`, `GET/POST/DELETE /v1/access/keys/`, `GET /v1/dreaming/status/`, `POST /v1/dreaming/run/` | Relation graph, master-only audit log, hashed scoped API keys and opt-in consolidation worker |
 
-Search responses are enriched without extra LLM calls: superseded/declined memories are filtered, near-duplicates are dropped (shingle Jaccard), kinds are diversified, fresh dynamic kinds get a recency boost, and `max_chars`, `max_total_chars`, `compact`, `dedupe`, `diversity`, `recency_boost` and `include.related` are honoured. `search_mode` accepts `memories`, `chunks` or `hybrid` (RRF merge). If upstream search fails the gateway answers `503` with `Retry-After: 5` instead of a misleadingly empty result.
+Search responses (`ext v1.2.0`) are enriched without extra LLM calls:
+- **Hybrid BM25 + exact-token RRF** (`hybrid_lexical`, default `true`): fuses pgvector hits with exact technical symbol/path/error-code matches while enforcing word-boundary matching for short plain tokens (`<=4` chars).
+- **Bi-temporal point-in-time queries** (`as_of=<ISO-8601 date/timestamp>`): filters memories valid at that instant using `mem0_ext.memory_validity` (confirmed `updates`/`duplicate` relations close `valid_until` and set `superseded_by`; undo reopens them). Pass `include.temporal: true` or `explain: true` to attach `temporal` metadata.
+- **Strict workspace scope** (`MEM0_EXPAND_WORKSPACE_APP=false` default): explicit `app_id="rafly-workspace"` queries stay strictly isolated instead of leaking other projects (`ip-test`, `opensource`, etc.). Omit `app_id` when a global cross-project search is intentional.
+- **Kind normalization** (`MEM0_NORMALIZE_MEMORY_KIND=true` default): conservatively reclassifies non-error memories stamped `error_resolution` into `verification`, `implementation`, `decision`, or `project_learning` without mutating `public.memories` (original label retained in `metadata.raw_kind`).
+- **Version freshness** (`MEM0_VERSION_FRESHNESS=true` default): demotes superseded release memories on the same `(subject, major)` track unless the query pins a specific version, passes `as_of`, or asks for history/changelog.
+- **Post-processing & failover**: superseded/declined memories are filtered, near-duplicates are dropped (shingle Jaccard), kinds are diversified, fresh dynamic kinds get a recency boost across both `score` and `_rrf_score`, and `max_chars`, `max_total_chars`, `compact`, `dedupe`, `diversity`, `recency_boost` and `include.related` are honoured. `search_mode` accepts `memories`, `chunks` or `hybrid` (RRF merge). If upstream search fails the gateway answers `503` with `Retry-After: 5` instead of a misleadingly empty result. `llm_proxy.py` caps chat attempts at `18s` / `45s` total deadline with a `90s` cooldown on `503` high-demand models.
 
 Scoped keys (`m0k_...`) are stored as SHA-256 hashes with least-privilege scopes (`read`, `write`, `delete`, `admin`) and optional `user_id`/`app_id` restrictions; the master `MEM0_SERVER_API_KEY` keeps full access. Every mutating call and every scoped-key operation is recorded in `audit_log`.
 
@@ -308,7 +324,13 @@ When no config file exists yet, `MEM0_MONITOR_URL` and `MEM0_MONITOR_API_KEY` se
 ### Build from source
 
 ```powershell
+# Python gateway + cross-harness contract tests
+python -m pytest gateway/tests -q
+# Live golden accuracy benchmark (skips cleanly if env vars are absent)
+python gateway/tests/bench_accuracy.py --require-live
+
 # Windows x64, Rust stable with the MSVC toolchain
+cargo clippy --manifest-path desktop/Cargo.toml --all-targets -- -D warnings
 cargo test --release --manifest-path desktop/Cargo.toml
 cargo build --release --locked --manifest-path desktop/Cargo.toml
 # binary: desktop/target/release/mem0-monitor.exe (or %CARGO_TARGET_DIR%\release\mem0-monitor.exe)

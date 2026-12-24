@@ -5,7 +5,6 @@ use chrono::{Duration, Local, NaiveDate};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, Rangef, Response, RichText, Sense, Stroke, Ui, Vec2,
 };
-use std::f32::consts::{FRAC_PI_2, TAU};
 
 pub fn kind_color(kind: &str) -> Color32 {
     match kind {
@@ -50,51 +49,6 @@ pub fn latency_color(ms: f64) -> Color32 {
     } else {
         col_accent_dim()
     }
-}
-
-/// Circular refresh control. Lime arc shows time left before the next auto refresh.
-pub fn refresh_ring(ui: &mut Ui, loading: bool, progress: f32, now: f32) -> Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(34.0, 34.0), Sense::click());
-    let p = ui.painter_at(rect);
-    let c = rect.center();
-    if resp.hovered() {
-        p.circle_filled(c, 16.0, col_card_hi());
-    }
-    p.circle_stroke(c, 13.0, Stroke::new(1.2, col_rule()));
-    if loading {
-        let a = now * 5.5;
-        draw_arc(&p, c, 13.0, a, a + 2.1, Stroke::new(1.8, col_accent()));
-        draw_arc(
-            &p,
-            c,
-            13.0,
-            a + 2.8,
-            a + 3.4,
-            Stroke::new(1.8, tint(col_accent(), 90)),
-        );
-    } else {
-        let frac = (1.0 - progress).clamp(0.0, 1.0);
-        if frac > 0.01 {
-            draw_arc(
-                &p,
-                c,
-                13.0,
-                -FRAC_PI_2,
-                -FRAC_PI_2 + frac * TAU,
-                Stroke::new(1.8, col_accent()),
-            );
-        }
-        let col = if resp.hovered() {
-            col_accent()
-        } else {
-            col_text()
-        };
-        draw_arc(&p, c, 5.2, 0.7, 5.1, Stroke::new(1.4, col));
-        let a = 5.1f32;
-        let tip = c + Vec2::new(a.cos(), a.sin()) * 5.2;
-        p.circle_filled(tip, 1.5, col);
-    }
-    resp
 }
 
 pub const REQ_TIME_X: f32 = 12.0;
@@ -543,9 +497,8 @@ pub fn activity_chart(ui: &mut Ui, snap: &Snapshot, width: f32, height: f32) {
             hovered = Some((idx, start + Duration::days(idx as i64), counts[idx]));
         }
     }
-    for i in 0..14 {
+    for (i, &count) in counts.iter().enumerate() {
         let x = rect.left() + i as f32 * (bar_w + gap);
-        let count = counts[i];
         let is_hover = matches!(hovered, Some((h, _, _)) if h == i);
         if count == 0 {
             p.hline(
@@ -635,7 +588,7 @@ pub fn pager(
     );
     let next_resp = ui.interact(
         next_rect,
-        ui.id().with("pager_next"),
+        ui.scope_id().with("pager_next"),
         if page + 1 < pages {
             Sense::click()
         } else {
@@ -644,7 +597,7 @@ pub fn pager(
     );
     let prev_resp = ui.interact(
         prev_rect,
-        ui.id().with("pager_prev"),
+        ui.scope_id().with("pager_prev"),
         if page > 0 {
             Sense::click()
         } else {
@@ -755,8 +708,4 @@ pub fn combo(
                 }
             }
         });
-}
-
-pub fn delta_dot(p: &egui::Painter, center: egui::Pos2, color: Color32) {
-    p.circle_filled(center, 2.2, color);
 }

@@ -151,7 +151,7 @@ pub fn requests(app: &mut App, ui: &mut Ui) {
         );
         sort_requests(&mut items, app.req_sort);
         let count = items.len();
-        let pages = ((count + PAGE_SIZE - 1) / PAGE_SIZE).max(1);
+        let pages = count.div_ceil(PAGE_SIZE).max(1);
         if app.req_page >= pages {
             app.req_page = pages - 1;
         }
@@ -270,7 +270,7 @@ pub fn request_drawer(app: &mut App, ui: &mut Ui) {
         Pos2::new(head.right() - 38.0, head.top() + 11.0),
         Vec2::new(26.0, 26.0),
     );
-    let close = ui.interact(close_rect, ui.id().with("drawer_close_req"), Sense::click());
+    let close = ui.interact(close_rect, ui.scope_id().with("drawer_close_req"), Sense::click());
     let cp = ui.painter_at(close_rect);
     if close.hovered() {
         cp.rect_filled(close_rect, CornerRadius::same(4), col_card_hi());

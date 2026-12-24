@@ -111,8 +111,9 @@ impl ToastKind {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub enum UpdateDownload {
+    #[default]
     Idle,
     Downloading {
         is_msi: bool,
@@ -127,11 +128,12 @@ pub enum UpdateDownload {
     Failed(String),
 }
 
-impl Default for UpdateDownload {
-    fn default() -> Self {
-        Self::Idle
-    }
-}
+type MemDetailMsg = (
+    String,
+    Vec<MemoryHistoryItem>,
+    Vec<MemoryRelationItem>,
+    Option<MemoryValidity>,
+);
 
 /// State for v0.1.5 operator panels: scoped API keys, audit log, memory CRUD,
 /// drawer history/relations, semantic search, and two-step semantic forget.
@@ -181,7 +183,7 @@ pub struct OpsState {
     pub mem_history: Vec<MemoryHistoryItem>,
     pub mem_relations: Vec<MemoryRelationItem>,
     pub mem_validity: Option<MemoryValidity>,
-    pub mem_detail_rx: Option<mpsc::Receiver<(String, Vec<MemoryHistoryItem>, Vec<MemoryRelationItem>, Option<MemoryValidity>)>>,
+    pub mem_detail_rx: Option<mpsc::Receiver<MemDetailMsg>>,
 
     // Core Memory blocks (Letta-style)
     pub core_blocks: Vec<CoreMemoryBlock>,
@@ -218,7 +220,7 @@ pub enum UpdateStatus {
     Idle,
     Checking,
     UpToDate { latest: String },
-    Available(update::ReleaseInfo),
+    Available(Box<update::ReleaseInfo>),
     Failed(String),
 }
 
@@ -239,7 +241,6 @@ pub struct App {
     pub fetch_gen: u64,
     pub tab: Tab,
     pub last_fetch: Option<Instant>,
-    pub started: Instant,
     pub toast: Option<Toast>,
     pub last_error_key: Option<String>,
 
@@ -247,7 +248,6 @@ pub struct App {
     pub intel: IntelSnapshot,
     pub intel_loading: bool,
     pub intel_rx: Option<mpsc::Receiver<IntelSnapshot>>,
-    pub intel_gen: u64,
     pub review_rx: Option<mpsc::Receiver<Result<(), String>>>,
     pub review_pending: Option<String>,
     pub dream_rx: Option<mpsc::Receiver<Result<serde_json::Value, String>>>,
@@ -349,13 +349,11 @@ impl App {
                 Tab::Overview
             },
             last_fetch: None,
-            started: Instant::now(),
             toast: None,
             last_error_key: None,
             intel: IntelSnapshot::default(),
             intel_loading: false,
             intel_rx: None,
-            intel_gen: 0,
             review_rx: None,
             review_pending: None,
             dream_rx: None,
@@ -474,7 +472,7 @@ impl App {
 
     pub fn update_available(&self) -> Option<&update::ReleaseInfo> {
         match &self.update_status {
-            UpdateStatus::Available(info) => Some(info),
+            UpdateStatus::Available(info) => Some(info.as_ref()),
             _ => None,
         }
     }
@@ -654,7 +652,7 @@ impl App {
             self.toast_warning("Key details required", "Enter a name and select at least one scope.", None);
             return;
         }
-        let days = self.ops.key_days.trim().parse::<u64>().ok().filter(|&d| d >= 1 && d <= 3650);
+        let days = self.ops.key_days.trim().parse::<u64>().ok().filter(|&d| (1..=3650).contains(&d));
         let cfg = self.cfg.clone();
         let user = self.ops.key_user.clone();
         let app_id = self.ops.key_app.clone();
@@ -1506,7 +1504,7 @@ impl App {
                     let version = check.release.version.clone();
                     let already_dismissed =
                         !interactive && self.cfg.dismissed_update.eq_ignore_ascii_case(&version);
-                    self.update_status = UpdateStatus::Available(check.release);
+                    self.update_status = UpdateStatus::Available(Box::new(check.release));
                     if !already_dismissed {
                         self.update_popup = true;
                     }
@@ -1553,14 +1551,13 @@ impl App {
             self.focus_search = true;
             return;
         }
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            if self.selected_memory.take().is_some()
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape))
+            && (self.selected_memory.take().is_some()
                 || self.selected_request.take().is_some()
                 || self.selected_entity.take().is_some()
-                || self.graph_selected.take().is_some()
-            {
-                return;
-            }
+                || self.graph_selected.take().is_some())
+        {
+            return;
         }
         if ctx.egui_wants_keyboard_input() {
             return;
@@ -1647,7 +1644,7 @@ impl App {
                         Vec2::new(RAIL_W - 20.0, 54.0),
                     );
                     let resp =
-                        ui.interact(rect, ui.id().with(("nav", tab.index())), Sense::click());
+                        ui.interact(rect, ui.scope_id().with(("nav", tab.index())), Sense::click());
                     let active = self.tab == tab;
                     let hovered = resp.hovered();
                     let active_t = anim_bool(ui.ctx(), resp.id.with("on"), active, 0.20);
@@ -1798,7 +1795,7 @@ impl App {
                     Vec2::splat(34.0),
                 );
                 let ring_resp =
-                    ui.interact(ring_rect, ui.id().with("refresh_ring"), Sense::click());
+                    ui.interact(ring_rect, ui.scope_id().with("refresh_ring"), Sense::click());
                 let p = ui.painter_at(ring_rect);
                 let c = ring_rect.center();
                 if ring_resp.hovered() {
@@ -1925,7 +1922,7 @@ impl App {
                     Vec2::new(112.0, 28.0),
                 );
                 let auto_resp =
-                    ui.interact(auto_rect, ui.id().with("auto_refresh"), Sense::click());
+                    ui.interact(auto_rect, ui.scope_id().with("auto_refresh"), Sense::click());
                 let p = ui.painter_at(auto_rect);
                 p.text(
                     Pos2::new(auto_rect.left(), auto_rect.center().y - 5.0),
@@ -1944,7 +1941,7 @@ impl App {
                         col_accent(),
                         anim_bool(
                             ui.ctx(),
-                            ui.id().with("auto_switch_label"),
+                            ui.scope_id().with("auto_switch_label"),
                             self.cfg.auto_refresh,
                             0.18,
                         ),
@@ -1955,7 +1952,7 @@ impl App {
                     Vec2::new(28.0, 14.0),
                 );
                 let on = self.cfg.auto_refresh;
-                let on_t = anim_bool(ui.ctx(), ui.id().with("auto_switch"), on, 0.18);
+                let on_t = anim_bool(ui.ctx(), ui.scope_id().with("auto_switch"), on, 0.18);
                 let track_fill = lerp_color(col_card(), tint(col_accent(), 60), on_t);
                 p.rect_filled(track, CornerRadius::same(7), track_fill);
                 p.rect_stroke(
@@ -2002,7 +1999,7 @@ impl App {
         let mut dismissed = false;
         let mut chosen: Option<ToastAction> = None;
 
-        egui::Area::new(egui::Id::new("toast"))
+        egui::Area::new(egui::Id::unique("toast"))
             .anchor(
                 Align2::RIGHT_BOTTOM,
                 Vec2::new(-16.0, -16.0 + (1.0 - ease) * 10.0),
@@ -2138,7 +2135,7 @@ impl App {
                 spread: 0,
                 color: Color32::from_black_alpha(if col_ink().a() < 255 { 110 } else { 85 }),
             });
-        let modal = egui::Modal::new(egui::Id::new("update_modal"))
+        let modal = egui::Modal::new(egui::Id::unique("update_modal"))
             .backdrop_color(Color32::from_black_alpha(if col_ink().a() < 255 {
                 120
             } else {
@@ -2298,20 +2295,19 @@ impl App {
                     } else if primary_button(ui, "OPEN RELEASE PAGE").clicked() {
                         action_url = Some(info.html_url.clone());
                     }
-                    if info.zip_url.is_some() {
-                        if ui
+                    if info.zip_url.is_some()
+                        && ui
                             .add_enabled(!is_busy, |ui: &mut Ui| {
                                 crate::views::ghost_button(ui, "DOWNLOAD ZIP", false)
                             })
                             .clicked()
-                        {
-                            dl_zip = true;
-                        }
+                    {
+                        dl_zip = true;
                     }
-                    if matches!(self.update_dl, UpdateDownload::Failed(_)) {
-                        if crate::views::ghost_button(ui, "BROWSER", false).clicked() {
-                            action_url = Some(info.html_url.clone());
-                        }
+                    if matches!(self.update_dl, UpdateDownload::Failed(_))
+                        && crate::views::ghost_button(ui, "BROWSER", false).clicked()
+                    {
+                        action_url = Some(info.html_url.clone());
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;

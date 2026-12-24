@@ -130,7 +130,7 @@ pub fn check_for_update() -> Result<UpdateCheck, String> {
     let url = std::env::var("MEM0_UPDATE_API_URL")
         .ok()
         .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty() && is_web_url(&v))
+        .filter(|v| !v.is_empty() && is_web_url(v))
         .unwrap_or_else(|| DEFAULT_API_URL.to_string());
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(5))

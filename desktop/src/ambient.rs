@@ -14,7 +14,7 @@ pub fn paint(ctx: &egui::Context, theme: ThemeId, now: f32) {
         return;
     }
     let painter = ctx
-        .layer_painter(LayerId::new(Order::Background, egui::Id::new("ambient_fx")))
+        .layer_painter(LayerId::new(Order::Background, egui::Id::unique("ambient_fx")))
         .with_clip_rect(rect);
     match kind {
         AmbientKind::Petals => paint_petals(&painter, rect, now),
@@ -319,8 +319,8 @@ fn paint_embers(p: &Painter, rect: egui::Rect, t: f32) {
         let envelope = (u * std::f32::consts::PI).sin().powf(0.8);
         let x = rect.left()
             + hash(idx, 207) * rect.width()
-            + (10.0 + 18.0 * z) * (t * (0.28 + 0.4 * hash(idx, 209)) + hash(idx, 211) * 6.28).sin();
-        let wobble = 0.65 + 0.35 * (t * (1.1 + hash(idx, 213) * 1.7) + hash(idx, 215) * 6.28).sin();
+            + (10.0 + 18.0 * z) * (t * (0.28 + 0.4 * hash(idx, 209)) + hash(idx, 211) * std::f32::consts::TAU).sin();
+        let wobble = 0.65 + 0.35 * (t * (1.1 + hash(idx, 213) * 1.7) + hash(idx, 215) * std::f32::consts::TAU).sin();
         let alpha = (envelope * wobble * (60.0 + 115.0 * z)) as u8;
         if alpha < 4 {
             continue;

@@ -873,7 +873,7 @@ fn ingest_card(app: &App, ui: &mut Ui) {
             }
             rows = counts.into_iter().collect();
         }
-        rows.sort_by(|a, b| b.1.cmp(&a.1));
+        rows.sort_by_key(|a| std::cmp::Reverse(a.1));
         let total: u64 = rows.iter().map(|r| r.1).sum::<u64>().max(1);
         let palette = [
             col_accent(),
