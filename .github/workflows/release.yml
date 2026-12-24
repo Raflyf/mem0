@@ -22,6 +22,8 @@ jobs:
         shell: pwsh
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -92,22 +94,83 @@ jobs:
             -o dist/Mem0Setup.msi
           Get-Item dist/Mem0Setup.msi | Select-Object Name, Length
 
-      - name: Package portable zip
+      - name: Package portable zip and checksums
         run: |
           $version = "${{ steps.ver.outputs.version }}"
+          $zipName = "Mem0Monitor-portable-$version-win64.zip"
           Compress-Archive -Path desktop/target/release/mem0-monitor.exe `
-            -DestinationPath "dist/Mem0Monitor-portable-$version-win64.zip" -Force
+            -DestinationPath "dist/$zipName" -Force
+          $msiHash = (Get-FileHash -LiteralPath "dist/Mem0Setup.msi" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $zipHash = (Get-FileHash -LiteralPath "dist/$zipName" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$msiHash  Mem0Setup.msi`n$zipHash  $zipName`n" | Set-Content -LiteralPath "dist/SHA256SUMS.txt" -NoNewline -Encoding ascii
+          Get-Content -LiteralPath "dist/SHA256SUMS.txt"
+
+      - name: Build release notes from CHANGELOG.md
+        id: notes
+        env:
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $version = "${{ steps.ver.outputs.version }}"
+          $tag = "v$version"
+          $zipName = "Mem0Monitor-portable-$version-win64.zip"
+          $msiHash = (Get-FileHash -LiteralPath "dist/Mem0Setup.msi" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $zipHash = (Get-FileHash -LiteralPath "dist/$zipName" -Algorithm SHA256).Hash.ToLowerInvariant()
+          $changelog = Get-Content -LiteralPath CHANGELOG.md -Raw
+          $pattern = '(?ms)^## ' + [regex]::Escape($tag) + '\r?\n\s*(.*?)(?=^---\s*\r?$|^\#\# |\z)'
+          $entry = [regex]::Match($changelog, $pattern)
+          if (-not $entry.Success) {
+            if ("${{ github.ref }}" -like 'refs/tags/v*') {
+              throw "Missing CHANGELOG.md section '## $tag'"
+            }
+            $changes = "Automated build for $tag (no matching section in CHANGELOG.md)."
+          } else {
+            $changes = $entry.Groups[1].Value.Trim()
+          }
+          $prevTag = (git tag --list 'v*' --sort=-v:refname | Where-Object { $_ -ne $tag } | Select-Object -First 1)
+          $compareLine = if ($prevTag) { "`n**Full Changelog:** https://github.com/$env:GH_REPO/compare/$prevTag...$tag" } else { "" }
+          $notes = @"
+          ## Mem0 Monitor $tag
+
+          $changes
+
+          ---
+
+          ### Download and verification
+
+          - [Windows x64 installer (MSI)](https://github.com/$env:GH_REPO/releases/download/$tag/Mem0Setup.msi)
+          - [Portable ZIP (win64)](https://github.com/$env:GH_REPO/releases/download/$tag/$zipName)
+          - [SHA256SUMS.txt](https://github.com/$env:GH_REPO/releases/download/$tag/SHA256SUMS.txt)
+          - [GitHub Actions build](https://github.com/$env:GH_REPO/actions/runs/$env:GITHUB_RUN_ID): gateway tests, Clippy, desktop tests, release build, MSI, and portable ZIP passed.
+
+          **Installer SHA256:** ``$msiHash``
+          **Portable ZIP SHA256:** ``$zipHash``$compareLine
+
+          ### Installation notes
+
+          - Unsigned build. Keep Windows security protections enabled and verify checksums above before running.
+          - Installs per-user to ``%LOCALAPPDATA%\Programs\Mem0 Monitor``; user settings in ``%APPDATA%\Mem0Monitor\config.json`` are preserved across upgrades and uninstall.
+          - Requires a reachable self-hosted Mem0 gateway URL and Bearer API key (master key for Access Keys/Audit/Review/Context/Forget panels).
+          - Built-in updater checks GitHub Releases silently, downloads MSI/ZIP over HTTPS GitHub hosts, verifies SHA-256 digests, and launches ``msiexec /i`` natively.
+          "@
+          $notes | Set-Content -LiteralPath "dist/release-notes.md" -Encoding utf8
 
       - uses: actions/upload-artifact@v4
         with:
           name: mem0-monitor-windows
-          path: dist/*
+          path: |
+            dist/Mem0Setup.msi
+            dist/Mem0Monitor-portable-*.zip
+            dist/SHA256SUMS.txt
+            dist/release-notes.md
 
       - name: Publish GitHub release
         if: startsWith(github.ref, 'refs/tags/v') || inputs.release == true
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
+          name: Mem0 Monitor v${{ steps.ver.outputs.version }}
+          body_path: dist/release-notes.md
+          generate_release_notes: false
           files: |
             dist/Mem0Setup.msi
             dist/Mem0Monitor-portable-*.zip
+            dist/SHA256SUMS.txt

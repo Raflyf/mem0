@@ -1,38 +1,187 @@
-# Changelog & Version Matrix
+# Changelog
 
-Tracks **Mem0 Monitor (desktop)** and **Gateway Extensions (`mem0_ext`)** side by side so releases never drift.
+All notable changes to **Mem0 Monitor (desktop)** and **Gateway Extensions (`mem0_ext`)** are documented here. Release workflow `.github/workflows/release.yml` extracts the matching `## vX.Y.Z` section automatically when publishing a GitHub Release.
+
+## Unreleased
+
+### Added
+
+- **Gateway `ext v1.2.0` accuracy, freshness, and isolation guards** (`fe6a917`, deployed on VPS):
+  - `strict_workspace_scope` (`MEM0_EXPAND_WORKSPACE_APP=false` default): stops silent cross-project leakage from other `app_id`s into `rafly-workspace` queries (live `Noise@5` dropped from `31.11%` to `0.00%`).
+  - `kind_normalization` (`MEM0_NORMALIZE_MEMORY_KIND=true` default): conservatively reclassifies non-error `error_resolution` entries into `project_learning`, `implementation`, `verification`, or `decision` without mutating `public.memories` (original label kept in `metadata.raw_kind`; live misclass rate dropped from `21.09%` to `0.00%`).
+  - `version_freshness` (`MEM0_VERSION_FRESHNESS=true` default): demotes superseded release memories on the same `(subject, major)` track unless the query specifies a version, `as_of`, or history keywords.
+  - Reusable live benchmark (`gateway/tests/bench_accuracy.py`), v1.2 unit tests (`gateway/tests/test_extensions_v12.py`), and cross-harness contract regression tests (`gateway/tests/test_harness_contracts.py` covering Antigravity, OpenCode, and DSH).
+
+### Fixed & Performance
+
+- **Hybrid RRF precision & recency**: word-boundary matching for short plain tokens (`<=4` chars) in `lexical_hybrid_fuse`, expanded EN/ID stopwords, and multiplied `_rrf_score` alongside `score` in `recency_boost` and `version_freshness`.
+- **LLM proxy failover bounds (`gateway/llm_proxy.py`)**: tightened `CHAT_ATTEMPT_TIMEOUT` (`50s -> 18s`), `CHAT_TOTAL_DEADLINE` (`95s -> 45s`), timeout cooldown (`15s -> 60s`), and `503` model cooldown (`20s -> 90s`).
+- **Rust Clippy hygiene & CI gate**: cleared all 66 warnings and 2 `approx_constant` errors across `desktop/src` (migrated deprecated `egui::Id::new` / `Ui::id`, removed dead helpers, added `#[allow(dead_code)]` on serde DTOs) and enforced `cargo clippy --locked --all-targets -- -D warnings` in `.github/workflows/release.yml`.
+
+### Documentation
+
+- Synced `README.md` with `/v1/core*`, `/v1/reflect/`, `/v1/memories/{id}/validity/`, bi-temporal `as_of` queries, and `ext v1.2.0` toggles.
+
+---
+
+## v0.1.7
+
+### Added
+
+- **Core Memory blocks in Intel tab (`5`)**: view, create, edit, and delete bounded self-editable Core Memory blocks (`rules`, `architecture`, `preferences`, `state`) backed by `/v1/core/`.
+- **Deterministic Reflect panel**: surface recurring learnings and error patterns from `/v1/reflect/` (0 LLM calls) with one-click promote-to-core support.
+- **Bi-Temporal Validity in Memory inspector**: displays `valid_from`, `valid_until`, `superseded_by`, and current validity state via `/v1/memories/{id}/validity/`.
+- **Gateway `ext v1.1.0` / `v1.1.1` intelligence upgrades**:
+  - Hybrid BM25 + exact-token RRF fusion on `public.memories` (`lexical_hybrid_fuse`).
+  - Bi-temporal validity tracking (`mem0_ext.memory_validity`) closed on confirmed `updates`/`duplicate` relations and reopened on undo.
+  - `?id_prefix=` fast lookup for short memory IDs in `GET /v1/memories/` and tightened `_STOPWORDS_HYBRID`.
+  - Cross-harness MCP/plugin parity: 5 MCP tools in Antigravity (`search_memories`, `save_memory`, `get_memory`, `core_memory`, `reflect`) plus OpenCode/DSH v1.1 tool parity.
+
+### Verification and limits
+
+- `python -m pytest gateway/tests -q`: 77 passed.
+- `cargo test --locked --manifest-path desktop/Cargo.toml`: 21 passed.
+- Release build and WiX v5 MSI + portable ZIP packaging passed on GitHub Actions.
+
+---
+
+## v0.1.6
+
+### Added
+
+- **Smooth UI transitions & hover micro-interactions**: eased hover/active states and calmer tab transitions across navigation, controls, chips, and theme cards.
+- **Local embedding LRU + TTL cache (`gateway/llm_proxy.py`)**: caches short/query embeddings (512 entries, 600s TTL) to cut repeated search latency without extra CPU queueing.
+
+### Fixed & Performance
+
+- **Graph `NODE DETAIL` inspector clipping bug**: switched panel layout to `top_down` with explicit wrapping width so title, close button, and kind chip no longer clip off-screen.
+- **Graph readability & layout spacing**: wider airy spacing with 22-sweep anti-overlap passes so edges and node clusters stay legible.
+- **Gateway search clause pruning**: `_prune_subsumed_clauses` removes redundant search clauses to reduce upstream fan-out latency.
+
+### Verification and limits
+
+- Release binary, MSI, and portable ZIP built and verified via GitHub Actions.
+- `MEM0_DREAMING_ENABLED=true` enabled on live VPS deployment.
+
+---
+
+## v0.1.5
+
+### Added
+
+- **Native in-app updater**: downloads MSI or portable ZIP directly inside Mem0 Monitor with a live progress bar, restricts downloads to HTTPS GitHub hosts, verifies SHA-256 asset digests when published, and launches `msiexec /i` natively (or reveals the ZIP in Explorer).
+- **Access Keys & Audit Log panels (Settings `6`)**: issue and revoke hashed `m0k_...` scoped API keys (`read`/`write`/`delete`/`admin`, optional `user_id`/`app_id` bounds) and browse the master-only audit log.
+- **Memory CRUD, live semantic search, and two-step Forget (Memories `2`)**: **+ ADD**, inline **EDIT**, two-click **DELETE**, **SEMANTIC** search mode, live **HISTORY** and **RELATIONS** in the inspector drawer, and preview-then-confirm **FORGET...**.
+
+### Fixed & Performance
+
+- **Fixed `LOCAL_EMBED_TIMEOUT` `NameError` in `gateway/llm_proxy.py`**: eliminated live `503` failures on local embedding queue submissions and added end-to-end queue tests.
+- **Containerized upstream patch copy (`deploy/Dockerfile`)**: copied patched `repo/mem0/memory/main.py` into `site-packages` so `linked_memory_ids` stays active in production images, plus upstream SSRF/no-redirect/CSV hardening.
+
+### Verification and limits
+
+- Release build, gateway tests, and desktop unit tests passed on GitHub Actions.
+
+---
+
+## v0.1.4
+
+### Added
+
+- **Interactive force-directed Memory Graph (Graph `4`)**: switch between `GRAPH` and `ENTITIES` modes with pan, zoom, node dragging, kind/app/text filters, implicit/explicit/declined/superseded toggles, neighbor focus dimming, and inline node inspector.
+- **Gateway `/v1/graph/` endpoint**: builds explainable explicit relation edges plus implicit `similar`, `session`, `file`, and `project` links with zero LLM calls.
+
+### Fixed & Performance
+
+- **Intel UI layout overhaul**: cleaner responsive cards for Profile, Context, Review Queue, Relations, Documents, and Dreaming console.
+- **Gateway hardening**: tightened scoping, dreaming worker safeguards, chunker bounds, and documentation.
+
+### Verification and limits
+
+- Release build, gateway tests, and desktop tests passed on GitHub Actions.
+
+---
+
+## v0.1.3
+
+### Added
+
+- **Intel view (`5`)**: profile (static/dynamic + buckets), organization/scope context editor, review queue (approve/decline), relations table, and indexed documents viewer.
+- **Gateway intelligence layer (`mem0_ext`) & Postgres read-model**: bypasses upstream's 1000-row cap, adds `/v1/profile/`, `/v1/context/`, `/v1/documents/`, `/v1/relations/`, `/v1/review/`, `/v1/forget/`, `/v1/access/keys/`, and `/v1/audit/`.
+
+### Fixed & Performance
+
+- **WCAG contrast & layout budget fixes**: switched accent foreground selection to true WCAG contrast ratio, moved ambient effects to background layer, and tightened `fit_chars`/`truncate` budgets across all 6 themes.
+
+### Verification and limits
+
+- 46 gateway tests and 11 desktop tests passed; MSI + portable ZIP published via GitHub Actions.
+
+---
+
+## v0.1.2
+
+### Added
+
+- **Six live themes with eased transitions**: Graphite Sage, AMOLED Noir, Acrylic Glass (real Windows acrylic blur + custom hex accent), Sakura Blossom, Midnight Sapphire, and Cafe Ember, with toggleable ambient motion paused when hidden.
+- **Startup update check popup**: checks GitHub Releases silently on launch with **LATER** and **SKIP** options.
+- **Gateway embedding prioritization & kind inference**: priority queue for short search embeddings in `llm_proxy.py` and deterministic `metadata.kind` inference on ingest.
+
+### Verification and limits
+
+- Desktop tests, release build, and MSI packaging passed on GitHub Actions.
+
+---
+
+## v0.1.1
+
+### Added
+
+- **Desktop UX polish**: clipboard paste (`Ctrl+V` via `arboard`), inline settings validation, typed toast notifications with action buttons, first-run Settings focus flow, and copy confirmations.
+- **Branded WiX v5 installer**: custom carbon/lime welcome, license, progress, finish, maintenance, and remove dialogs installing per-user to `%LOCALAPPDATA%\Programs\Mem0 Monitor`.
+
+### Verification and limits
+
+- Desktop tests, release build, and branded MSI + portable ZIP packaging passed on GitHub Actions.
+
+---
+
+## v0.1.0
+
+### Added
+
+- **Initial self-hosted Mem0 stack**: Docker Compose deployment (`mem0` OSS v2.2.1 pinned at `94c3fe9`, dashboard, pgvector Postgres, multi-key LLM/embedding fallback proxy), systemd FastAPI compatibility gateway, and `scripts/setup-vps.sh`.
+- **Initial Mem0 Monitor desktop app**: native Rust/egui Windows x64 console with Overview, Memories, Requests, Entities, and Settings views, `--selftest` CLI mode, branded `.ico`/`VERSIONINFO`, WiX v5 installer, and GitHub Actions release pipeline.
+
+---
 
 ## Version Matrix
 
-| Date (UTC+7) | Desktop Tag | Gateway Ext | Commit / CI | Highlights |
-| :--- | :--- | :--- | :--- | :--- |
-| 2026-12-24 | `v0.1.7` (unchanged) | `ext v1.2.0` | `fe6a917` (VPS deploy) | `strict_workspace_scope` (`Noise@5` `31.11% -> 0.00%`), `kind_normalization` (`error_resolution` misclass `21.09% -> 0.00%`), `version_freshness` (`stale_demoted`), hybrid RRF short-token word boundaries + `_rrf_score` recency multiplier, `llm_proxy.py` `18s/45s/90s` failover bounds, `bench_accuracy.py` & `test_extensions_v12.py`. Active harnesses migrated to least-privilege `m0k_...` scoped keys (`read`, `write`, `user_id="rafly"`). |
-| 2026-12-23 | `v0.1.7` | `ext v1.1.1` | `81261d3`, `7dc08fa` (CI `51385549531`) | `?id_prefix=` fast lookup, tightened `_STOPWORDS_HYBRID`, Antigravity MCP expanded to 5 tools (`search_memories`, `save_memory`, `get_memory`, `core_memory`, `reflect`), OpenCode/DSH v1.1 tool parity, Desktop Core Memory / Reflect / Bi-Temporal Validity UI. |
-| 2026-12-23 | `v0.1.6` (unchanged) | `ext v1.1.0` | `0369e25` (VPS deploy) | Zero-LLM upgrades: `lexical_hybrid_fuse` (BM25 + RRF), bi-temporal `mem0_ext.memory_validity`, `CoreMemoryService`, deterministic `reflect_memories`, Progressive Disclosure (`-38.2%` chars). |
-| 2026-12-23 | `v0.1.6` | `ext v1.0.x` | `0dd3aad`, `fa9287d` (CI `51378927092`) | Gateway `_prune_subsumed_clauses`, `llm_proxy.py` LRU+TTL embed cache (512, 600s), `MEM0_DREAMING_ENABLED=true`, desktop graph `NODE DETAIL` top-down clipping fix, airy layout + 22-sweep anti-overlap, tab transitions. |
-| 2026-12-23 | `v0.1.5` | `ext v1.0.x` | `f37d9e6`, `2fc0400` (CI `51369690761`) | Native in-app updater (HTTPS GitHub allowlist + SHA-256 + `msiexec /i`), Access Keys / Audit Log UI, Memory CRUD + live semantic search + 2-step Forget, `LOCAL_EMBED_TIMEOUT` fix, `Dockerfile` upstream `main.py` copy (`linked_memory_ids`). |
-| 2026-12-23 | `v0.1.4` | `ext v1.0.0` | `31cca4a`, `d357e52` | Interactive force-directed Memory Graph, Intel UI overhaul, security/scoping/dreaming hardening. |
+| Date (UTC+7) | Desktop Tag | Gateway Ext | Commit / CI |
+| :--- | :--- | :--- | :--- |
+| 2026-12-24 | `v0.1.7` (unchanged) | `ext v1.2.0` | `fe6a917`, `255b1d4` (VPS deploy) |
+| 2026-12-23 | `v0.1.7` | `ext v1.1.1` | `81261d3`, `7dc08fa` (CI `51385549531`) |
+| 2026-12-23 | `v0.1.6` | `ext v1.0.x` | `0dd3aad`, `fa9287d` (CI `51378927092`) |
+| 2026-12-23 | `v0.1.5` | `ext v1.0.x` | `f37d9e6`, `2fc0400` (CI `51369690761`) |
+| 2026-12-23 | `v0.1.4` | `ext v1.0.0` | `31cca4a`, `d357e52` (CI `51362286994`) |
+| 2026-12-23 | `v0.1.3` | `ext v1.0.0` | `2cfa010`, `b2aa031` (CI `51345517582`) |
+| 2026-12-23 | `v0.1.2` | gateway pre-ext | `1fe4f29`, `3aa844d` (CI `51322315140`) |
+| 2026-12-20 | `v0.1.1` | gateway pre-ext | `b9207a2` (CI `50565659192`) |
+| 2026-12-19 | `v0.1.0` | gateway pre-ext | `304534e`, `31a6ae5` (CI `50498373458`) |
 
 ## Intentionally Avoided Tradeoffs
 
-Do not add these without a strong, measured reason:
 - Auto-merge from dreaming worker, LLM rerankers, or LLM-generated graph edges (cost, latency, false-positive risk).
 - Continuous background re-embedding, WebSocket real-time sync, or complex multi-tenant RBAC (VPS CPU/RAM load and bug surface).
 - Extra desktop views beyond the 6 core views (UI complexity and layout regression risk).
 
 ## Release Checklist (Desktop + Gateway)
 
-1. **Version alignment**: bump `desktop/Cargo.toml` (+ `Cargo.lock`) for desktop releases and `gateway/mem0_ext/config.py` (`EXTENSION_VERSION`) for gateway releases; record both side by side in the Version Matrix above.
-2. **Automated checks**:
+1. Bump `desktop/Cargo.toml` (+ `Cargo.lock`) and/or `gateway/mem0_ext/config.py` (`EXTENSION_VERSION`), move `Unreleased` items into a new `## vX.Y.Z` heading in `CHANGELOG.md`, and add a row to the Version Matrix.
+2. Run checks:
    - `python -m pytest gateway/tests -q`
-   - `cargo clippy --manifest-path desktop/Cargo.toml --all-targets -- -D warnings`
+   - `cargo clippy --locked --manifest-path desktop/Cargo.toml --all-targets -- -D warnings`
    - `cargo test --locked --manifest-path desktop/Cargo.toml`
-   - `cargo build --release --locked --manifest-path desktop/Cargo.toml` (for desktop releases)
-3. **Gateway deploy (if `gateway/` changed)**:
-   - Back up `/data/mem0/{server.py,llm_proxy.py,mem0_ext/}` into `/data/backups/mem0/pre-<ver>-<ts>/`.
-   - Stage in non-sudo `/tmp/`, install with exact ownership (`user:user` gateway, `root:root` `llm_proxy.py`), `py_compile`, restart `mem0-server.service` and `mem0-official-llm_proxy-1`.
-   - Verify `/health` `extensions_version`, `upstream: true`, `storage.extension_backend: "postgres"`.
-   - Run `python gateway/tests/bench_accuracy.py --require-live` and verify `Noise@5 == 0%` and `error_resolution_misclass_pct == 0%`.
-4. **Docs & Git**:
-   - Sync `README.md` for new endpoints/env toggles and `MEM0_VPS.md` for operational evidence.
-   - Commit with Conventional Commits (`git status --short` clean, no secrets), push `main`, and tag `vX.Y.Z` only when shipping a new desktop MSI/ZIP via `.github/workflows/release.yml`.
+   - `cargo build --release --locked --manifest-path desktop/Cargo.toml`
+3. If `gateway/` changed: back up `/data/mem0/{server.py,llm_proxy.py,mem0_ext/}`, deploy via non-sudo `/tmp/` staging + `py_compile`, restart `mem0-server.service` and `mem0-official-llm_proxy-1`, verify `/health`, and run `python gateway/tests/bench_accuracy.py --require-live`.
+4. Commit, push `main`, and push tag `vX.Y.Z` for desktop releases (workflow generates `SHA256SUMS.txt` and formatted release notes from `CHANGELOG.md`).
