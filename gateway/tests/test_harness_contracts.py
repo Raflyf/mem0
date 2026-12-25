@@ -31,6 +31,7 @@ from mem0_ext.intelligence import build_profile
 _HOME = Path.home()
 _AG_CORE = _HOME / ".gemini" / "config" / "plugins" / "mem0" / "core"
 _OC_VENDOR = _HOME / ".config" / "opencode" / "vendor" / "mem0-opencode-plugin" / "dist"
+_DSH_LOCAL_JS = _HOME / ".dsh" / "profiles" / "desktop" / "plugins" / "mem0-deepseek-local" / "dist" / "index.js"
 _DSH_JS = _HOME / ".dsh" / "profiles" / "desktop" / "node_modules" / "@mem0" / "deepseek-plugin" / "dist" / "index.js"
 
 
@@ -186,9 +187,10 @@ class LocalHarnessContractTests(unittest.TestCase):
             self.assertIn(tool, idx_txt)
 
     def test_dsh_redaction_profile_and_tool_contracts(self) -> None:
-        if not _DSH_JS.is_file():
+        target = _DSH_LOCAL_JS if _DSH_LOCAL_JS.is_file() else _DSH_JS
+        if not target.is_file():
             self.skipTest("DSH mem0 plugin not installed on this runner")
-        txt = _DSH_JS.read_text(encoding="utf-8")
+        txt = target.read_text(encoding="utf-8")
         self.assertIn("SECRET_PATTERNS", txt)
         self.assertIn("<private", txt)
         self.assertIn("## Mem0 Profile", txt)
