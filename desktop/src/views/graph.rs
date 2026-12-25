@@ -1,24 +1,29 @@
-//! Interactive force-directed memory graph view.
+//! Interactive Obsidian-style force-directed memory graph view.
 //!
-//! Layout runs off the UI thread in `crate::api::fetch_graph`; this module
-//! handles filtering, pan/zoom/node dragging, focus highlighting, and the
-//! selected-node inspector.
+//! Layout runs off the UI thread in `crate::api::fetch_graph_with`; this module
+//! handles filtering, live elastic node dragging, smooth 1-hop/2-hop focus
+//! choreography, curved neural synapses with travelling signal pulses,
+//! non-overlapping hub labels, clickable edge-type filters, hover preview cards,
+//! and the selected-node inspector.
 use super::{card, chip, filter_input, ghost_button, hairline, kv_row, masthead};
 use crate::app::{App, GraphMode};
 use crate::model::{fmt_date_time, fmt_relative, GraphEdge, GraphNode};
 use crate::theme::*;
 use crate::widgets::kind_color;
 use eframe::egui::{
-    self, Align, Align2, Color32, CornerRadius, CursorIcon, Frame, Layout, Margin, Pos2, Rect,
-    Response, ScrollArea, Sense, Stroke, StrokeKind, Ui, Vec2,
+    self, Align, Align2, Color32, CornerRadius, CursorIcon, Frame, Layout, Margin, Painter, Pos2,
+    Rect, Response, ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui, Vec2,
 };
 use std::collections::HashMap;
+use std::time::Duration;
 
 const MIN_ZOOM: f32 = 0.35;
 const MAX_ZOOM: f32 = 4.5;
 const MAX_WORLD_COORD: f32 = 1.8;
 const MAX_AUTO_LABELS: usize = 80;
-const LABEL_ZOOM_THRESHOLD: f32 = 1.8;
+const DEFAULT_HUB_LABELS: usize = 16;
+const LABEL_ZOOM_THRESHOLD: f32 = 1.55;
+const NODE_LIMIT_STEPS: [u32; 3] = [300, 500, 800];
 
 const LEGEND_EDGES: [(&str, &str, bool); 5] = [
     ("similar", "similar", true),
@@ -89,6 +94,28 @@ pub fn relation_color(relation: &str, implicit: bool) -> Color32 {
     }
 }
 
+pub fn edge_bucket(edge: &GraphEdge) -> &'static str {
+    if !edge.implicit {
+        return "explicit";
+    }
+    match edge.relation.as_str() {
+        "similar" => "similar",
+        "session" => "session",
+        "file" => "file",
+        "project" => "project",
+        _ => "similar",
+    }
+}
+
+fn next_limit_step(current: u32) -> u32 {
+    for &step in &NODE_LIMIT_STEPS {
+        if step > current {
+            return step;
+        }
+    }
+    NODE_LIMIT_STEPS[0]
+}
+
 fn node_matches(node: &GraphNode, query: &str, kind: &str, app_filter: &str) -> bool {
     if !kind.is_empty() && node.kind != kind {
         return false;
@@ -121,7 +148,60 @@ fn node_matches(node: &GraphNode, query: &str, kind: &str, app_filter: &str) -> 
 }
 
 fn node_radius(degree: u32) -> f32 {
-    (2.5 + (degree as f32).sqrt() * 1.35).clamp(2.6, 7.6)
+    (2.9 + (degree as f32).sqrt() * 1.65).clamp(3.0, 9.8)
+}
+
+fn quadratic_ctrl(a: Pos2, b: Pos2, bend_sign: f32) -> Pos2 {
+    let diff = b - a;
+    let len = diff.length().max(0.001);
+    let mid = Pos2::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+    let normal = Vec2::new(-diff.y / len, diff.x / len);
+    let offset = (len * 0.11).clamp(3.0, 24.0) * bend_sign;
+    mid + normal * offset
+}
+
+fn eval_quad(a: Pos2, ctrl: Pos2, b: Pos2, t: f32) -> Pos2 {
+    let inv = 1.0 - t;
+    Pos2::new(
+        inv * inv * a.x + 2.0 * inv * t * ctrl.x + t * t * b.x,
+        inv * inv * a.y + 2.0 * inv * t * ctrl.y + t * t * b.y,
+    )
+}
+
+fn draw_curved_edge(
+    p: &Painter,
+    a: Pos2,
+    b: Pos2,
+    bend_sign: f32,
+    stroke: Stroke,
+    glow: Option<Stroke>,
+    pulse: Option<(f32, Color32)>,
+) {
+    let len = a.distance(b);
+    if len < 14.0 {
+        if let Some(g) = glow {
+            p.line_segment([a, b], g);
+        }
+        p.line_segment([a, b], stroke);
+        return;
+    }
+    let ctrl = quadratic_ctrl(a, b, bend_sign);
+    let steps = if glow.is_some() { 12usize } else { 8usize };
+    let mut pts: Vec<Pos2> = Vec::with_capacity(steps + 1);
+    for s in 0..=steps {
+        let t = s as f32 / steps as f32;
+        pts.push(eval_quad(a, ctrl, b, t));
+    }
+    if let Some(g) = glow {
+        p.add(Shape::line(pts.clone(), g));
+    }
+    p.add(Shape::line(pts, stroke));
+    if let Some((u, col)) = pulse {
+        let q = eval_quad(a, ctrl, b, u.clamp(0.0, 1.0));
+        p.circle_filled(q, 4.2, tint(col, 68));
+        p.circle_filled(q, 2.0, tint(col, 245));
+        p.circle_filled(q, 1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 210));
+    }
 }
 
 fn kind_filter_chip(ui: &mut Ui, label: &str, dot: Option<Color32>, active: bool) -> Response {
@@ -194,7 +274,7 @@ pub fn graph_view(app: &mut App, ui: &mut Ui) {
             };
             masthead(
                 ui,
-                "MEMORY GRAPH  /  IMPLICIT + EXPLICIT LINKS",
+                "MEMORY GRAPH  /  SECOND-BRAIN CONSTELLATION",
                 "Memory graph",
                 &right,
             );
@@ -212,7 +292,7 @@ pub fn graph_view(app: &mut App, ui: &mut Ui) {
                 }
             }
 
-            // Toolbar: mode switch + counts on left, view controls on right.
+            // Toolbar: mode switch + counts on left, interactive view controls on right.
             let mut request_reload = false;
             let mut request_fit = false;
             let mut server_filter_changed = false;
@@ -249,7 +329,21 @@ pub fn graph_view(app: &mut App, ui: &mut Ui) {
                     if ghost_button(ui, "LABELS", app.graph_show_labels).clicked() {
                         app.graph_show_labels = !app.graph_show_labels;
                     }
-                    if ghost_button(ui, "SUPERSEDED", app.graph_params.include_superseded).clicked() {
+                    let hop_label = if app.graph_hop_depth >= 2 {
+                        "2-HOP"
+                    } else {
+                        "1-HOP"
+                    };
+                    if ghost_button(ui, hop_label, app.graph_hop_depth >= 2).clicked() {
+                        app.graph_hop_depth = if app.graph_hop_depth >= 2 { 1 } else { 2 };
+                    }
+                    let lim_label = format!("{} MAX", app.graph_params.limit);
+                    if ghost_button(ui, &lim_label, app.graph_params.limit > 300).clicked() {
+                        app.graph_params.limit = next_limit_step(app.graph_params.limit);
+                        server_filter_changed = true;
+                    }
+                    if ghost_button(ui, "SUPERSEDED", app.graph_params.include_superseded).clicked()
+                    {
                         app.graph_params.include_superseded = !app.graph_params.include_superseded;
                         server_filter_changed = true;
                     }
@@ -294,8 +388,10 @@ pub fn graph_view(app: &mut App, ui: &mut Ui) {
             };
 
             let query_lc = app.graph_search.trim().to_ascii_lowercase();
-            let filter_active =
-                !query_lc.is_empty() || !app.graph_kind.is_empty() || !app.graph_app.is_empty();
+            let filter_active = !query_lc.is_empty()
+                || !app.graph_kind.is_empty()
+                || !app.graph_app.is_empty()
+                || !app.graph_hidden_rels.is_empty();
             let matched: Vec<bool> = app
                 .graph
                 .resp
@@ -340,6 +436,7 @@ pub fn graph_view(app: &mut App, ui: &mut Ui) {
                     app.graph_search.clear();
                     app.graph_kind.clear();
                     app.graph_app.clear();
+                    app.graph_hidden_rels.clear();
                 }
             });
 
@@ -376,6 +473,9 @@ pub fn graph_view(app: &mut App, ui: &mut Ui) {
             let canvas_w = (total_w - inspector_w - gap).max(240.0);
 
             let mut inspector_action: InspectorAction = InspectorAction::None;
+            let mut next_inspector_hover: Option<String> = None;
+            let node_filter_active =
+                !query_lc.is_empty() || !app.graph_kind.is_empty() || !app.graph_app.is_empty();
             ui.allocate_ui_with_layout(
                 Vec2::new(total_w, avail_h),
                 Layout::left_to_right(Align::TOP),
@@ -389,23 +489,32 @@ pub fn graph_view(app: &mut App, ui: &mut Ui) {
                         .show(ui, |ui| {
                             let size = Vec2::new(canvas_w - 2.0, (avail_h - 2.0).max(280.0));
                             let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
-                            draw_graph(app, ui, rect, &resp, &matched, filter_active);
+                            draw_graph(app, ui, rect, &resp, &matched, node_filter_active);
                         });
 
                     if show_inspector {
                         ui.add_space(gap);
-                        inspector_action = draw_inspector(app, ui, inspector_w, avail_h);
+                        let (act, hov) = draw_inspector(app, ui, inspector_w, avail_h);
+                        inspector_action = act;
+                        next_inspector_hover = hov;
                     }
                 },
             );
+            app.graph_inspector_hover = next_inspector_hover;
 
             match inspector_action {
                 InspectorAction::None => {}
-                InspectorAction::Close => app.graph_selected = None,
-                InspectorAction::SelectNode(id) => app.graph_selected = Some(id),
+                InspectorAction::Close => {
+                    app.graph_selected = None;
+                    app.graph_inspector_hover = None;
+                }
+                InspectorAction::SelectNode(id) => {
+                    app.graph_selected = Some(id);
+                    app.graph_inspector_hover = None;
+                }
                 InspectorAction::CenterNode(idx) => {
                     if let Some(&(wx, wy)) = app.graph.pos.get(idx) {
-                        let base = (canvas_w - 2.0).min((avail_h - 2.0).max(280.0)) * 0.44;
+                        let base = (canvas_w - 2.0).min((avail_h - 2.0).max(280.0)) * 0.46;
                         let scale = base * app.graph_zoom;
                         app.graph_pan = (-wx * scale, -wy * scale);
                     }
@@ -442,9 +551,9 @@ fn draw_graph(
 ) {
     let p = ui.painter_at(rect);
 
-    // Subtle dot grid so panning and zoom have a spatial anchor.
+    // Subtle cosmic dot grid so panning and zoom have a spatial anchor.
     let step = 34.0;
-    let dot_col = tint(col_rule(), 85);
+    let dot_col = tint(col_rule(), 75);
     let mut y = rect.top() + 17.0;
     while y < rect.bottom() {
         let mut x = rect.left() + 17.0;
@@ -491,21 +600,18 @@ fn draw_graph(
         id_to_idx.insert(node.id.as_str(), i);
     }
 
-    // Build screen-space positions and index edge endpoints once per frame.
-    let base = (rect.width().min(rect.height()) * 0.48).max(40.0);
+    // Build screen-space positions and filter active edge types.
+    let base = (rect.width().min(rect.height()) * 0.46).max(40.0);
     let scale = base * app.graph_zoom;
     let center = rect.center() + Vec2::new(app.graph_pan.0, app.graph_pan.1);
 
-    let mut screen_pos: Vec<Pos2> = Vec::with_capacity(n);
-    let mut degrees: Vec<u32> = Vec::with_capacity(n);
-    for (i, node) in app.graph.resp.nodes.iter().enumerate() {
-        let &(wx, wy) = app.graph.pos.get(i).unwrap_or(&(0.0, 0.0));
-        screen_pos.push(center + Vec2::new(wx * scale, wy * scale));
-        degrees.push(node.degree);
-    }
-
     let mut edge_pairs: Vec<(usize, usize, usize)> = Vec::with_capacity(app.graph.resp.edges.len());
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut active_deg: Vec<u32> = vec![0; n];
     for (ei, edge) in app.graph.resp.edges.iter().enumerate() {
+        if app.graph_hidden_rels.contains(edge_bucket(edge)) {
+            continue;
+        }
         let (Some(&a), Some(&b)) = (
             id_to_idx.get(edge.source.as_str()),
             id_to_idx.get(edge.target.as_str()),
@@ -514,20 +620,44 @@ fn draw_graph(
         };
         if a != b {
             edge_pairs.push((ei, a, b));
+            adj[a].push(b);
+            adj[b].push(a);
+            active_deg[a] += 1;
+            active_deg[b] += 1;
         }
     }
 
-    // Hit-test hovered node (and press origin on drag start so fast drags grab small nodes).
+    let mut screen_pos: Vec<Pos2> = Vec::with_capacity(n);
+    let mut degrees: Vec<u32> = Vec::with_capacity(n);
+    for (i, node) in app.graph.resp.nodes.iter().enumerate() {
+        let &(wx, wy) = app.graph.pos.get(i).unwrap_or(&(0.0, 0.0));
+        screen_pos.push(center + Vec2::new(wx * scale, wy * scale));
+        let deg = if app.graph_hidden_rels.is_empty() {
+            node.degree.max(active_deg[i])
+        } else {
+            active_deg[i]
+        };
+        degrees.push(deg);
+    }
+
+    // Reserve legend rect early so clicks on legend buttons do not deselect canvas nodes.
+    let legend_w = 372.0_f32.min((rect.width() - 120.0).max(168.0));
+    let legend_rect = Rect::from_min_size(
+        Pos2::new(rect.left() + 10.0, rect.bottom() - 34.0),
+        Vec2::new(legend_w, 24.0),
+    );
+
+    // Hit-test hovered node (skipping legend area).
     let hit_test = |pt: Option<Pos2>| -> Option<usize> {
         let ptr = pt?;
-        if !rect.contains(ptr) {
+        if !rect.contains(ptr) || legend_rect.contains(ptr) {
             return None;
         }
         let mut best: Option<usize> = None;
         let mut best_dist = f32::MAX;
         let mut best_matched = false;
         for (i, &sp) in screen_pos.iter().enumerate() {
-            let hit_r = (node_radius(degrees[i]) + 4.5).max(10.0);
+            let hit_r = (node_radius(degrees[i]) + 5.0).max(11.0);
             let dist = sp.distance(ptr);
             if dist <= hit_r {
                 let is_matched = !filter_active || matched.get(i).copied().unwrap_or(true);
@@ -564,7 +694,7 @@ fn draw_graph(
         }
     }
 
-    // Drag node or pan canvas.
+    // Drag node (with gentle Obsidian elastic spring pull on direct neighbors) or pan canvas.
     if resp.drag_started() {
         let origin = ui.input(|i| i.pointer.press_origin()).or(pointer);
         app.graph_drag_node = hit_test(origin).map(|i| app.graph.resp.nodes[i].id.clone());
@@ -573,14 +703,30 @@ fn draw_graph(
         let delta = resp.drag_delta();
         if let Some(drag_id) = app.graph_drag_node.as_deref() {
             if let Some(&idx) = id_to_idx.get(drag_id) {
-                if let Some(slot) = app.graph.pos.get_mut(idx) {
-                    if scale > 0.001 {
-                        slot.0 = (slot.0 + delta.x / scale).clamp(-MAX_WORLD_COORD, MAX_WORLD_COORD);
-                        slot.1 = (slot.1 + delta.y / scale).clamp(-MAX_WORLD_COORD, MAX_WORLD_COORD);
+                if scale > 0.001 {
+                    let dwx = delta.x / scale;
+                    let dwy = delta.y / scale;
+                    if let Some(slot) = app.graph.pos.get_mut(idx) {
+                        slot.0 = (slot.0 + dwx).clamp(-MAX_WORLD_COORD, MAX_WORLD_COORD);
+                        slot.1 = (slot.1 + dwy).clamp(-MAX_WORLD_COORD, MAX_WORLD_COORD);
                     }
+                    // Elastic tug on connected neighbors so dragging feels live & organic.
+                    let pull = 0.16_f32;
+                    for &nb in &adj[idx] {
+                        if let Some(slot) = app.graph.pos.get_mut(nb) {
+                            slot.0 = (slot.0 + dwx * pull).clamp(-MAX_WORLD_COORD, MAX_WORLD_COORD);
+                            slot.1 = (slot.1 + dwy * pull).clamp(-MAX_WORLD_COORD, MAX_WORLD_COORD);
+                        }
+                    }
+                    // Refresh screen_pos immediately for the dragged cluster so there is zero frame lag.
+                    for (i, pos_out) in screen_pos.iter_mut().enumerate() {
+                        let &(wx, wy) = app.graph.pos.get(i).unwrap_or(&(0.0, 0.0));
+                        *pos_out = center + Vec2::new(wx * scale, wy * scale);
+                    }
+                    ui.ctx().request_repaint();
                 }
             }
-        } else {
+        } else if !pointer.is_some_and(|pt| legend_rect.contains(pt)) {
             app.graph_pan.0 += delta.x;
             app.graph_pan.1 += delta.y;
         }
@@ -588,7 +734,7 @@ fn draw_graph(
     if resp.drag_stopped() {
         app.graph_drag_node = None;
     }
-    if resp.clicked() {
+    if resp.clicked() && !pointer.is_some_and(|pt| legend_rect.contains(pt)) {
         app.graph_selected = hovered_idx.map(|i| app.graph.resp.nodes[i].id.clone());
     }
     app.graph_hovered = hovered_idx.map(|i| app.graph.resp.nodes[i].id.clone());
@@ -597,30 +743,54 @@ fn draw_graph(
         ui.ctx().set_cursor_icon(CursorIcon::Grabbing);
     } else if hovered_idx.is_some() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    } else if resp.hovered() {
+    } else if resp.hovered() && !pointer.is_some_and(|pt| legend_rect.contains(pt)) {
         ui.ctx().set_cursor_icon(CursorIcon::Grab);
     }
 
-    // Focus set: selected node takes precedence over hover for edge dimming.
+    // Smooth Obsidian focus set: hovered node dynamically previews its neighborhood
+    // (or selected node holds focus when pointer is not hovering another node).
     let selected_idx = app
         .graph_selected
         .as_deref()
         .and_then(|id| id_to_idx.get(id).copied());
-    let focus_idx = selected_idx.or(hovered_idx);
-    let mut is_neighbor = vec![false; n];
+    let inspector_hover_idx = app
+        .graph_inspector_hover
+        .as_deref()
+        .and_then(|id| id_to_idx.get(id).copied());
+    let focus_idx = hovered_idx.or(selected_idx);
+    let focus_t = anim_bool(
+        ui.ctx(),
+        ui.scope_id().with("graph_focus_t"),
+        focus_idx.is_some(),
+        0.16,
+    );
+    let mut hop_dist = vec![255u8; n];
     if let Some(fi) = focus_idx {
-        is_neighbor[fi] = true;
-        for &(_, a, b) in &edge_pairs {
-            if a == fi {
-                is_neighbor[b] = true;
-            } else if b == fi {
-                is_neighbor[a] = true;
+        hop_dist[fi] = 0;
+        for &nb in &adj[fi] {
+            if hop_dist[nb] > 1 {
+                hop_dist[nb] = 1;
+            }
+        }
+        if app.graph_hop_depth >= 2 {
+            for &nb in &adj[fi] {
+                for &nb2 in &adj[nb] {
+                    if hop_dist[nb2] > 2 {
+                        hop_dist[nb2] = 2;
+                    }
+                }
             }
         }
     }
 
-    // Edges.
-    let cull_rect = rect.expand(40.0);
+    let now_s = ui.ctx().input(|i| i.time) as f32;
+    let pulse_active = focus_idx.is_some() && app.cfg.ambient_motion && app.is_visible();
+    if pulse_active {
+        ui.ctx().request_repaint_after(Duration::from_millis(33));
+    }
+
+    // Curved neural synapses.
+    let cull_rect = rect.expand(56.0);
     for &(ei, a, b) in &edge_pairs {
         let pa = screen_pos[a];
         let pb = screen_pos[b];
@@ -631,39 +801,76 @@ fn draw_graph(
         let col = relation_color(&edge.relation, edge.implicit);
         let both_match = !filter_active
             || (matched.get(a).copied().unwrap_or(true) && matched.get(b).copied().unwrap_or(true));
-        let (alpha, width) = if let Some(fi) = focus_idx {
-            if a == fi || b == fi {
-                (
-                    if edge.implicit { 195 } else { 235 },
-                    if edge.implicit { 1.4 } else { 1.9 },
-                )
-            } else {
-                (20, 0.8)
-            }
-        } else if filter_active {
+        let bend_sign = if ((a ^ b) & 1) == 0 { 1.0 } else { -1.0 };
+
+        let is_inspector_pair = match (selected_idx, inspector_hover_idx) {
+            (Some(s), Some(h)) => (a == s && b == h) || (a == h && b == s),
+            _ => false,
+        };
+        let is_direct = focus_idx.is_some_and(|fi| a == fi || b == fi);
+        let is_second_hop = app.graph_hop_depth >= 2
+            && !is_direct
+            && focus_idx.is_some()
+            && ((hop_dist[a] == 1 && hop_dist[b] <= 2) || (hop_dist[b] == 1 && hop_dist[a] <= 2));
+
+        let base_alpha: f32 = if filter_active {
             if both_match {
-                (
-                    if edge.implicit { 130 } else { 195 },
-                    if edge.implicit { 1.1 } else { 1.5 },
-                )
+                if edge.implicit { 125.0 } else { 195.0 }
             } else {
-                (18, 0.7)
+                16.0
             }
         } else if edge.implicit {
-            (125, 1.05)
+            92.0
         } else {
-            (215, 1.55)
+            195.0
         };
-        p.line_segment([pa, pb], Stroke::new(width, tint(col, alpha)));
-        // Subtle luminous highlight on active neighbor edges.
-        if let Some(fi) = focus_idx {
-            if a == fi || b == fi {
-                p.line_segment([pa, pb], Stroke::new(width + 2.4, tint(col, 42)));
-            }
-        }
+        let (target_alpha, width) = if is_inspector_pair {
+            (250.0_f32, 2.5_f32)
+        } else if is_direct {
+            (
+                if edge.implicit { 215.0 } else { 245.0 },
+                if edge.implicit { 1.55 } else { 2.1 },
+            )
+        } else if is_second_hop {
+            (if edge.implicit { 88.0 } else { 125.0 }, 1.0)
+        } else if focus_idx.is_some() {
+            (14.0, 0.75)
+        } else {
+            (base_alpha, if edge.implicit { 0.95 } else { 1.55 })
+        };
+
+        let alpha = (base_alpha + (target_alpha - base_alpha) * focus_t).clamp(10.0, 255.0) as u8;
+        let glow = if is_inspector_pair {
+            Some(Stroke::new(width + 4.5, tint(col, 95)))
+        } else if is_direct {
+            Some(Stroke::new(width + 3.0, tint(col, (52.0 * focus_t) as u8)))
+        } else {
+            None
+        };
+        let pulse = if pulse_active && (is_direct || is_inspector_pair) {
+            let phase = ((ei as f32 * 0.273) + now_s * 0.52).fract();
+            let u = if focus_idx == Some(b) {
+                1.0 - phase
+            } else {
+                phase
+            };
+            Some((u, col))
+        } else {
+            None
+        };
+
+        draw_curved_edge(
+            &p,
+            pa,
+            pb,
+            bend_sign,
+            Stroke::new(width, tint(col, alpha)),
+            glow,
+            pulse,
+        );
     }
 
-    // Nodes.
+    // Nodes (with luminous Obsidian hub halos & specular centers).
     let rim_col = col_ink();
     for (i, node) in app.graph.resp.nodes.iter().enumerate() {
         let sp = screen_pos[i];
@@ -673,37 +880,51 @@ fn draw_graph(
         let mut r = node_radius(degrees[i]);
         let is_selected = selected_idx == Some(i);
         let is_hovered = hovered_idx == Some(i);
-        if is_selected {
-            r += 1.6;
+        let is_insp_hov = inspector_hover_idx == Some(i);
+        if is_selected || is_insp_hov {
+            r += 2.0;
         } else if is_hovered {
-            r += 0.9;
+            r += 1.5;
         }
         let is_matched = !filter_active || matched.get(i).copied().unwrap_or(true);
-        let is_focused = focus_idx.is_none() || is_neighbor[i];
-        let alpha = if is_selected || is_hovered {
-            255
-        } else if focus_idx.is_some() {
-            if is_focused && is_matched {
-                235
-            } else {
-                55
-            }
-        } else if is_matched {
-            240
+        let base_alpha: f32 = if is_matched { 236.0 } else { 36.0 };
+        let focused_alpha: f32 = if is_selected || is_hovered || is_insp_hov {
+            255.0
+        } else if hop_dist[i] == 1 && is_matched {
+            245.0
+        } else if hop_dist[i] == 2 && is_matched {
+            155.0
         } else {
-            42
+            34.0
+        };
+        let alpha = if focus_idx.is_some() {
+            (base_alpha + (focused_alpha - base_alpha) * focus_t).clamp(24.0, 255.0) as u8
+        } else {
+            base_alpha as u8
         };
 
         let col = graph_kind_color(&node.kind);
-        if is_selected {
-            p.circle_filled(sp, r + 6.5, tint(col, 52));
-            p.circle_stroke(sp, r + 3.4, Stroke::new(1.5, col_text()));
-        } else if is_hovered {
-            p.circle_filled(sp, r + 5.0, tint(col, 44));
-            p.circle_stroke(sp, r + 2.8, Stroke::new(1.2, tint(col_text(), 220)));
-        } else if alpha > 160 && degrees[i] >= 5 {
-            p.circle_filled(sp, r + 2.6, tint(col, 24));
+        if is_selected || is_hovered || is_insp_hov {
+            let breathe = if app.cfg.ambient_motion && app.is_visible() {
+                (now_s * 3.0).sin() * 1.4
+            } else {
+                0.0
+            };
+            p.circle_filled(sp, r + 9.5 + breathe, tint(col, 24));
+            p.circle_filled(sp, r + 5.5 + breathe * 0.5, tint(col, 56));
+            p.circle_stroke(
+                sp,
+                r + 3.2,
+                Stroke::new(
+                    if is_selected || is_insp_hov { 1.6 } else { 1.2 },
+                    tint(col_text(), if is_selected { 245 } else { 220 }),
+                ),
+            );
+        } else if alpha > 140 && degrees[i] >= 4 {
+            p.circle_filled(sp, r + 6.5, tint(col, 16));
+            p.circle_filled(sp, r + 3.0, tint(col, 32));
         }
+
         if node.superseded {
             p.circle_filled(sp, r, tint(col_surface(), alpha));
             p.circle_stroke(sp, r, Stroke::new(1.6, tint(col, alpha)));
@@ -711,139 +932,331 @@ fn draw_graph(
             p.circle_filled(sp, r, tint(col, alpha));
             if alpha > 90 {
                 p.circle_stroke(sp, r, Stroke::new(1.0, tint(rim_col, alpha)));
+                if degrees[i] >= 3 || is_hovered || is_selected {
+                    p.circle_filled(
+                        Pos2::new(sp.x - r * 0.22, sp.y - r * 0.22),
+                        (r * 0.30).max(1.0),
+                        Color32::from_rgba_unmultiplied(255, 255, 255, alpha / 3),
+                    );
+                }
             }
         }
     }
 
-    // Labels: optional auto-labels (capped) plus always-on selected/hovered badge.
-    if app.graph_show_labels || app.graph_zoom >= LABEL_ZOOM_THRESHOLD {
-        let mut label_order: Vec<usize> = (0..n)
-            .filter(|&i| {
-                if selected_idx == Some(i) || hovered_idx == Some(i) {
-                    return false;
-                }
-                if !rect.contains(screen_pos[i]) {
-                    return false;
-                }
-                let is_matched = !filter_active || matched.get(i).copied().unwrap_or(true);
-                if focus_idx.is_some() {
-                    is_neighbor[i] && is_matched
-                } else {
-                    is_matched
-                }
-            })
-            .collect();
-        label_order.sort_by(|&a, &b| degrees[b].cmp(&degrees[a]).then_with(|| a.cmp(&b)));
-        label_order.truncate(MAX_AUTO_LABELS);
-        for i in label_order {
-            let node = &app.graph.resp.nodes[i];
-            let text = truncate(&node.label, 28);
-            if text.is_empty() {
-                continue;
-            }
-            let sp = screen_pos[i];
-            let r = node_radius(degrees[i]);
-            p.text(
-                Pos2::new(sp.x, sp.y + r + 3.0),
-                Align2::CENTER_TOP,
-                text,
-                mono_id(7.8),
-                tint(col_dim(), 220),
-            );
-        }
-    }
-
-    // Draw pill callout for hovered and selected node on top without duplicating.
-    let callouts = if hovered_idx == selected_idx {
-        [selected_idx, None]
+    // Smart non-overlapping progressive labels:
+    // - Always label top hubs (degree >= 4) or active focus neighbors without collisions
+    // - Reveal more labels automatically on zoom or when LABELS toggle is ON.
+    let show_all_labels = app.graph_show_labels || app.graph_zoom >= LABEL_ZOOM_THRESHOLD;
+    let label_cap = if show_all_labels {
+        MAX_AUTO_LABELS
+    } else if focus_idx.is_some() {
+        12
     } else {
-        [hovered_idx, selected_idx]
+        DEFAULT_HUB_LABELS
     };
-    for idx in callouts.into_iter().flatten() {
-        let node = &app.graph.resp.nodes[idx];
-        let text = if node.label.trim().is_empty() {
-            truncate(&node.id, 36)
-        } else {
-            truncate(&node.label, 48)
-        };
-        let sp = screen_pos[idx];
-        let r = node_radius(degrees[idx]);
-        let galley = p.layout_no_wrap(text, mono_id(8.6), col_text());
-        let pad = Vec2::new(8.0, 4.0);
-        let mut box_rect = Rect::from_center_size(
-            Pos2::new(sp.x, sp.y - r - galley.size().y / 2.0 - 8.0),
-            galley.size() + pad * 2.0,
-        );
-        // Clamp pill inside canvas bounds.
-        if box_rect.top() < rect.top() + 4.0 {
-            box_rect = box_rect.translate(Vec2::new(0.0, r * 2.0 + box_rect.height() + 14.0));
-        }
-        let dx = if box_rect.left() < rect.left() + 4.0 {
-            rect.left() + 4.0 - box_rect.left()
-        } else if box_rect.right() > rect.right() - 4.0 {
-            rect.right() - 4.0 - box_rect.right()
-        } else {
-            0.0
-        };
-        box_rect = box_rect.translate(Vec2::new(dx, 0.0));
-        let accent = graph_kind_color(&node.kind);
-        p.rect_filled(box_rect, CornerRadius::same(4), tint(col_popup(), 238));
-        p.rect_stroke(
-            box_rect,
-            CornerRadius::same(4),
-            Stroke::new(1.0, tint(accent, 180)),
-            StrokeKind::Inside,
-        );
-        p.galley(box_rect.min + pad, galley, col_text());
-    }
+    let mut label_order: Vec<usize> = (0..n)
+        .filter(|&i| {
+            if selected_idx == Some(i) || hovered_idx == Some(i) {
+                return false;
+            }
+            if !rect.shrink(12.0).contains(screen_pos[i]) {
+                return false;
+            }
+            let is_matched = !filter_active || matched.get(i).copied().unwrap_or(true);
+            if !is_matched {
+                return false;
+            }
+            if focus_idx.is_some() {
+                hop_dist[i] == 1
+            } else if show_all_labels {
+                true
+            } else {
+                degrees[i] >= 4
+            }
+        })
+        .collect();
+    label_order.sort_by(|&a, &b| degrees[b].cmp(&degrees[a]).then_with(|| a.cmp(&b)));
 
-    // Bottom-left edge legend pill.
-    let legend_rect = Rect::from_min_size(
-        Pos2::new(rect.left() + 10.0, rect.bottom() - 32.0),
-        Vec2::new(346.0_f32.min((rect.width() - 120.0).max(160.0)), 22.0),
-    );
-    p.rect_filled(legend_rect, CornerRadius::same(4), tint(col_popup(), 205));
-    p.rect_stroke(
-        legend_rect,
-        CornerRadius::same(4),
-        Stroke::new(1.0, tint(col_rule(), 140)),
-        StrokeKind::Inside,
-    );
-    let mut lx = legend_rect.left() + 10.0;
-    let ly = legend_rect.center().y;
-    for (label, rel, implicit) in LEGEND_EDGES {
-        if lx + 56.0 > legend_rect.right() {
+    let mut placed_labels: Vec<Rect> = Vec::with_capacity(label_cap);
+    for i in label_order {
+        if placed_labels.len() >= label_cap {
             break;
         }
-        let col = relation_color(rel, implicit);
-        p.line_segment(
-            [Pos2::new(lx, ly), Pos2::new(lx + 11.0, ly)],
-            Stroke::new(if implicit { 1.3 } else { 2.0 }, col),
+        let node = &app.graph.resp.nodes[i];
+        let text = truncate(&node.label, if show_all_labels { 28 } else { 22 });
+        if text.is_empty() {
+            continue;
+        }
+        let sp = screen_pos[i];
+        let r = node_radius(degrees[i]);
+        let font = mono_id(if focus_idx.is_some() { 8.2 } else { 7.6 });
+        let txt_col = if focus_idx.is_some() {
+            tint(col_text(), 220)
+        } else {
+            tint(col_dim(), 185)
+        };
+        let galley = p.layout_no_wrap(text, font, txt_col);
+        let pos = Pos2::new(sp.x - galley.size().x * 0.5, sp.y + r + 3.5);
+        let lrect = Rect::from_min_size(pos, galley.size()).expand(3.0);
+        if lrect.bottom() > legend_rect.top() - 4.0
+            || placed_labels.iter().any(|prev| prev.intersects(lrect))
+        {
+            continue;
+        }
+        if focus_idx.is_some() {
+            p.rect_filled(lrect.shrink(1.0), CornerRadius::same(3), tint(col_surface(), 195));
+        }
+        p.galley(pos, galley, txt_col);
+        placed_labels.push(lrect);
+    }
+
+    // Compact badge on selected node when hovering a different node so selection stays anchored.
+    if let Some(sel) = selected_idx {
+        if hovered_idx != Some(sel) {
+            draw_node_pill(&p, rect, screen_pos[sel], degrees[sel], &app.graph.resp.nodes[sel]);
+        }
+    }
+
+    // Rich Obsidian floating preview card on hovered node (or selected node when hovered on it).
+    if let Some(hov) = hovered_idx {
+        draw_hover_card(
+            &p,
+            rect,
+            screen_pos[hov],
+            degrees[hov],
+            &app.graph.resp.nodes[hov],
+            &app.graph.resp.edges,
+            &app.graph_hidden_rels,
         );
+    }
+
+    // Interactive bottom-left edge legend filter pill (click any edge type to toggle).
+    p.rect_filled(legend_rect, CornerRadius::same(5), tint(col_popup(), 218));
+    p.rect_stroke(
+        legend_rect,
+        CornerRadius::same(5),
+        Stroke::new(1.0, tint(col_rule(), 145)),
+        StrokeKind::Inside,
+    );
+    let mut lx = legend_rect.left() + 8.0;
+    let ly = legend_rect.center().y;
+    for (label, rel, implicit) in LEGEND_EDGES {
         let g = p.layout_no_wrap(label.to_uppercase(), mono_id(7.4), col_dim());
-        let w = g.size().x;
-        p.galley(Pos2::new(lx + 15.0, ly - g.size().y / 2.0), g, col_dim());
-        lx += 15.0 + w + 12.0;
+        let item_w = 14.0 + g.size().x + 8.0;
+        if lx + item_w > legend_rect.right() - 4.0 {
+            break;
+        }
+        let item_rect = Rect::from_min_size(
+            Pos2::new(lx - 3.0, legend_rect.top() + 2.0),
+            Vec2::new(item_w, legend_rect.height() - 4.0),
+        );
+        let lresp = ui.interact(
+            item_rect,
+            ui.scope_id().with(("legend_toggle", label)),
+            Sense::click(),
+        );
+        if lresp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            p.rect_filled(item_rect, CornerRadius::same(3), tint(col_card_hi(), 180));
+        }
+        if lresp.clicked() && !app.graph_hidden_rels.remove(label) {
+            app.graph_hidden_rels.insert(label.to_string());
+        }
+        let hidden = app.graph_hidden_rels.contains(label);
+        let col = relation_color(rel, implicit);
+        let line_col = if hidden { tint(col_faint(), 90) } else { col };
+        let txt_col = if hidden { tint(col_faint(), 110) } else { col_dim() };
+        p.line_segment(
+            [Pos2::new(lx, ly), Pos2::new(lx + 10.0, ly)],
+            Stroke::new(if implicit { 1.4 } else { 2.1 }, line_col),
+        );
+        p.galley(Pos2::new(lx + 13.0, ly - g.size().y / 2.0), g, txt_col);
+        lx += item_w + 4.0;
     }
 
     // Bottom-right zoom readout (shortened on narrow canvases to avoid legend overlap).
-    let zoom_label = if rect.width() < 560.0 {
+    let zoom_label = if rect.width() < 600.0 {
         format!("{:.0}%", app.graph_zoom * 100.0)
     } else {
-        format!("{:.0}%  /  SCROLL ZOOM  ·  DRAG PAN", app.graph_zoom * 100.0)
+        format!(
+            "{:.0}%  /  SCROLL ZOOM  ·  DRAG NODE/PAN  ·  CLICK LEGEND",
+            app.graph_zoom * 100.0
+        )
     };
     p.text(
-        Pos2::new(rect.right() - 12.0, rect.bottom() - 14.0),
+        Pos2::new(rect.right() - 12.0, rect.bottom() - 15.0),
         Align2::RIGHT_BOTTOM,
         zoom_label,
-        mono_id(7.6),
+        mono_id(7.5),
         col_faint(),
     );
 }
 
-fn draw_inspector(app: &App, ui: &mut Ui, width: f32, height: f32) -> InspectorAction {
+fn draw_node_pill(p: &Painter, bounds: Rect, sp: Pos2, deg: u32, node: &GraphNode) {
+    let text = if node.label.trim().is_empty() {
+        truncate(&node.id, 32)
+    } else {
+        truncate(&node.label, 42)
+    };
+    let r = node_radius(deg);
+    let galley = p.layout_no_wrap(text, mono_id(8.2), col_text());
+    let pad = Vec2::new(7.0, 3.5);
+    let mut box_rect = Rect::from_center_size(
+        Pos2::new(sp.x, sp.y - r - galley.size().y * 0.5 - 9.0),
+        galley.size() + pad * 2.0,
+    );
+    if box_rect.top() < bounds.top() + 4.0 {
+        box_rect = box_rect.translate(Vec2::new(0.0, r * 2.0 + box_rect.height() + 14.0));
+    }
+    let dx = if box_rect.left() < bounds.left() + 4.0 {
+        bounds.left() + 4.0 - box_rect.left()
+    } else if box_rect.right() > bounds.right() - 4.0 {
+        bounds.right() - 4.0 - box_rect.right()
+    } else {
+        0.0
+    };
+    box_rect = box_rect.translate(Vec2::new(dx, 0.0));
+    let accent = graph_kind_color(&node.kind);
+    p.rect_filled(box_rect, CornerRadius::same(4), tint(col_popup(), 236));
+    p.rect_stroke(
+        box_rect,
+        CornerRadius::same(4),
+        Stroke::new(1.0, tint(accent, 185)),
+        StrokeKind::Inside,
+    );
+    p.galley(box_rect.min + pad, galley, col_text());
+}
+
+fn draw_hover_card(
+    p: &Painter,
+    bounds: Rect,
+    sp: Pos2,
+    deg: u32,
+    node: &GraphNode,
+    edges: &[GraphEdge],
+    hidden_rels: &std::collections::HashSet<String>,
+) {
+    let accent = graph_kind_color(&node.kind);
+    let max_w = 296.0_f32.min((bounds.width() - 24.0).max(180.0));
+    let pad = Vec2::new(10.0, 8.0);
+    let inner_w = (max_w - pad.x * 2.0).max(120.0);
+
+    // Header line: kind + optional app + link count.
+    let app_part = node
+        .app_id
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|a| format!("  ·  {}", truncate(a, 16)))
+        .unwrap_or_default();
+    let head_str = format!(
+        "{}{}  ·  {} {}",
+        node.kind.to_uppercase(),
+        app_part,
+        deg,
+        if deg == 1 { "LINK" } else { "LINKS" }
+    );
+    let head_galley = p.layout_no_wrap(truncate(&head_str, 44), mono_id(7.6), accent);
+
+    // Wrapped 2-line preview body.
+    let body_text = if node.label.trim().is_empty() {
+        truncate(&node.id, 40)
+    } else {
+        truncate(&node.label, 128)
+    };
+    let body_galley = p.layout(body_text, mono_id(8.5), col_text(), inner_w);
+
+    // Relation breakdown footer.
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for e in edges {
+        if hidden_rels.contains(edge_bucket(e)) {
+            continue;
+        }
+        if e.source == node.id || e.target == node.id {
+            *counts.entry(edge_bucket(e)).or_insert(0) += 1;
+        }
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for (bucket, _, _) in LEGEND_EDGES {
+        if let Some(&c) = counts.get(bucket) {
+            parts.push(format!("{c} {}", bucket.to_uppercase()));
+        }
+    }
+    let footer_galley = if parts.is_empty() {
+        None
+    } else {
+        Some(p.layout_no_wrap(parts.join("  ·  "), mono_id(7.2), col_faint()))
+    };
+
+    let content_w = head_galley
+        .size()
+        .x
+        .max(body_galley.size().x)
+        .max(footer_galley.as_ref().map(|g| g.size().x).unwrap_or(0.0))
+        .min(inner_w);
+    let content_h = head_galley.size().y
+        + 4.0
+        + body_galley.size().y
+        + footer_galley.as_ref().map(|g| 5.0 + g.size().y).unwrap_or(0.0);
+    let card_size = Vec2::new(content_w + pad.x * 2.0 + 10.0, content_h + pad.y * 2.0);
+
+    let r = node_radius(deg);
+    let mut card_rect = Rect::from_center_size(
+        Pos2::new(sp.x, sp.y - r - card_size.y * 0.5 - 12.0),
+        card_size,
+    );
+    if card_rect.top() < bounds.top() + 6.0 {
+        card_rect = card_rect.translate(Vec2::new(0.0, r * 2.0 + card_size.y + 22.0));
+    }
+    let dx = if card_rect.left() < bounds.left() + 6.0 {
+        bounds.left() + 6.0 - card_rect.left()
+    } else if card_rect.right() > bounds.right() - 6.0 {
+        bounds.right() - 6.0 - card_rect.right()
+    } else {
+        0.0
+    };
+    let dy = if card_rect.bottom() > bounds.bottom() - 40.0 {
+        (bounds.bottom() - 40.0 - card_rect.bottom()).min(0.0)
+    } else {
+        0.0
+    };
+    card_rect = card_rect.translate(Vec2::new(dx, dy));
+
+    p.rect_filled(
+        card_rect.translate(Vec2::new(0.0, 3.0)),
+        CornerRadius::same(7),
+        Color32::from_black_alpha(75),
+    );
+    p.rect_filled(card_rect, CornerRadius::same(6), tint(col_popup(), 246));
+    p.rect_stroke(
+        card_rect,
+        CornerRadius::same(6),
+        Stroke::new(1.1, tint(accent, 190)),
+        StrokeKind::Inside,
+    );
+    // Left accent spine
+    p.rect_filled(
+        Rect::from_min_size(card_rect.left_top(), Vec2::new(2.5, card_rect.height())),
+        CornerRadius::same(2),
+        accent,
+    );
+
+    let x0 = card_rect.left() + pad.x + 5.0;
+    let mut y0 = card_rect.top() + pad.y;
+    p.circle_filled(Pos2::new(x0 + 3.0, y0 + head_galley.size().y * 0.5), 3.0, accent);
+    let head_h = head_galley.size().y;
+    p.galley(Pos2::new(x0 + 10.0, y0), head_galley, accent);
+    y0 += head_h + 4.0;
+    let body_h = body_galley.size().y;
+    p.galley(Pos2::new(x0, y0), body_galley, col_text());
+    if let Some(fg) = footer_galley {
+        y0 += body_h + 5.0;
+        p.galley(Pos2::new(x0, y0), fg, col_faint());
+    }
+}
+
+fn draw_inspector(app: &App, ui: &mut Ui, width: f32, height: f32) -> (InspectorAction, Option<String>) {
     let Some(sel_id) = app.graph_selected.as_deref() else {
-        return InspectorAction::None;
+        return (InspectorAction::None, None);
     };
     let Some((sel_idx, node)) = app
         .graph
@@ -853,7 +1266,7 @@ fn draw_inspector(app: &App, ui: &mut Ui, width: f32, height: f32) -> InspectorA
         .enumerate()
         .find(|(_, n)| n.id == sel_id)
     else {
-        return InspectorAction::None;
+        return (InspectorAction::None, None);
     };
 
     let mut id_to_idx: HashMap<&str, usize> = HashMap::with_capacity(app.graph.resp.nodes.len());
@@ -890,6 +1303,7 @@ fn draw_inspector(app: &App, ui: &mut Ui, width: f32, height: f32) -> InspectorA
 
     let has_memory = app.snap.memories.iter().any(|m| m.id == node.id);
     let mut action = InspectorAction::None;
+    let mut hovered_neighbor: Option<String> = None;
 
     ui.allocate_ui_with_layout(
         Vec2::new(width, height),
@@ -988,7 +1402,10 @@ fn draw_inspector(app: &App, ui: &mut Ui, width: f32, height: f32) -> InspectorA
                                 ui.label(mono("FILES", 7.8, col_accent_dim()));
                                 ui.add_space(3.0);
                                 for f in node.files.iter().take(6) {
-                                    ui.add(egui::Label::new(mono(truncate(f, 36), 8.2, col_dim())).wrap());
+                                    ui.add(
+                                        egui::Label::new(mono(truncate(f, 36), 8.2, col_dim()))
+                                            .wrap(),
+                                    );
                                 }
                             }
 
@@ -1005,8 +1422,10 @@ fn draw_inspector(app: &App, ui: &mut Ui, width: f32, height: f32) -> InspectorA
                                 ui.label(mono("No linked nodes in this graph.", 8.4, col_dim()));
                             } else {
                                 for nb in neighbors.iter().take(24) {
-                                    let rel_col = relation_color(&nb.edge.relation, nb.edge.implicit);
-                                    let conf = (nb.edge.confidence * 100.0).round().clamp(0.0, 100.0);
+                                    let rel_col =
+                                        relation_color(&nb.edge.relation, nb.edge.implicit);
+                                    let conf =
+                                        (nb.edge.confidence * 100.0).round().clamp(0.0, 100.0);
                                     let row_w = (inner_w - 18.0).max(120.0);
                                     let row_resp = Frame::new()
                                         .fill(col_ink())
@@ -1034,7 +1453,10 @@ fn draw_inspector(app: &App, ui: &mut Ui, width: f32, height: f32) -> InspectorA
                                             } else {
                                                 truncate(&nb.node.label, 84)
                                             };
-                                            ui.add(egui::Label::new(mono(preview, 8.2, col_text())).wrap());
+                                            ui.add(
+                                                egui::Label::new(mono(preview, 8.2, col_text()))
+                                                    .wrap(),
+                                            );
                                         })
                                         .response;
                                     let click = ui.interact(
@@ -1043,6 +1465,7 @@ fn draw_inspector(app: &App, ui: &mut Ui, width: f32, height: f32) -> InspectorA
                                         Sense::click(),
                                     );
                                     if click.hovered() {
+                                        hovered_neighbor = Some(nb.node.id.clone());
                                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                                         ui.painter().rect_stroke(
                                             row_resp.rect,
@@ -1062,7 +1485,7 @@ fn draw_inspector(app: &App, ui: &mut Ui, width: f32, height: f32) -> InspectorA
         },
     );
 
-    action
+    (action, hovered_neighbor)
 }
 
 #[cfg(test)]
@@ -1122,5 +1545,39 @@ mod tests {
         assert_eq!(relation_color("duplicate", false), col_red());
         assert_eq!(relation_color("custom", true), col_faint());
         assert_eq!(relation_color("custom", false), col_accent());
+    }
+
+    #[test]
+    fn edge_bucket_and_limit_steps_behave_deterministically() {
+        let imp_sim = GraphEdge {
+            relation: "similar".into(),
+            implicit: true,
+            ..Default::default()
+        };
+        let imp_file = GraphEdge {
+            relation: "file".into(),
+            implicit: true,
+            ..Default::default()
+        };
+        let exp = GraphEdge {
+            relation: "updates".into(),
+            implicit: false,
+            ..Default::default()
+        };
+        assert_eq!(edge_bucket(&imp_sim), "similar");
+        assert_eq!(edge_bucket(&imp_file), "file");
+        assert_eq!(edge_bucket(&exp), "explicit");
+        assert_eq!(next_limit_step(300), 500);
+        assert_eq!(next_limit_step(500), 800);
+        assert_eq!(next_limit_step(800), 300);
+
+        let a = Pos2::new(0.0, 0.0);
+        let b = Pos2::new(100.0, 0.0);
+        let ctrl = quadratic_ctrl(a, b, 1.0);
+        assert!((ctrl.x - 50.0).abs() < 1e-3);
+        assert!(ctrl.y > 0.0);
+        let mid = eval_quad(a, ctrl, b, 0.5);
+        assert!((mid.x - 50.0).abs() < 1e-3);
+        assert!(mid.y > 0.0);
     }
 }

@@ -15,6 +15,7 @@ No LLM calls and no extra embedding calls are made here.
 from __future__ import annotations
 
 import hashlib
+import re
 from collections import Counter, defaultdict
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
@@ -22,6 +23,26 @@ from . import config
 from .intelligence import shingle_jaccard
 
 Pair = Tuple[str, str]
+_IMPLICIT_FILE_RE = re.compile(
+    r"(?<![A-Za-z0-9_-])("
+    r"[A-Za-z0-9_-]{2,48}\.(?:py|rs|ts|tsx|js|jsx|mjs|yml|yaml|toml|sql|md|sh|ps1|json|wxs|gguf)"
+    r"|Dockerfile"
+    r"|D\d{2,3}[A-Z][A-Za-z0-9]{3,36}"
+    r")(?![A-Za-z0-9_.-])"
+)
+_IGNORED_MENTIONS = {
+    "config.json",
+    "package.json",
+    "readme.md",
+    "index.js",
+    "index.ts",
+    "main.py",
+    "main.rs",
+    "mod.rs",
+    "lib.rs",
+    "app.rs",
+    "env.json",
+}
 
 
 def _md(item: Dict[str, Any]) -> Dict[str, Any]:
@@ -51,6 +72,27 @@ def _file_names(item: Dict[str, Any]) -> List[str]:
         if len(out) >= 6:
             break
     return out
+
+
+def _mentioned_artifacts(item: Dict[str, Any]) -> List[str]:
+    """Extract explicit file/film identifiers mentioned inside memory text.
+
+    Used only to connect graph ``file`` edges when plugins omit ``metadata.files``;
+    never mutates ``node["files"]``.
+    """
+    text = _text(item)
+    if not text:
+        return []
+    found: List[str] = []
+    for match in _IMPLICIT_FILE_RE.finditer(text):
+        token = match.group(1).strip().lower()
+        if token in _IGNORED_MENTIONS or len(token) < 4:
+            continue
+        if token not in found:
+            found.append(token)
+        if len(found) >= 5:
+            break
+    return found
 
 
 def _pair(a: str, b: str) -> Pair:
@@ -242,17 +284,31 @@ def build_graph(
                 if not add_edge(a, b, "session", confidence=0.6, status="implicit"):
                     break
 
-        # Files: same touched file links recent memories.
+        # Files: same touched or mentioned file/artifact links recent memories.
         files: Dict[str, List[Tuple[str, str]]] = defaultdict(list)
+        mention_freq: Counter = Counter()
+        extracted_mentions: Dict[str, List[str]] = {}
         for node in nodes:
-            for name in node.get("files") or []:
+            explicit_files = list(node.get("files") or [])
+            for name in explicit_files:
                 files[name].append((str(node.get("created_at") or ""), node["id"]))
+            if not explicit_files:
+                mentions = _mentioned_artifacts(item_by_id[node["id"]])
+                extracted_mentions[node["id"]] = mentions
+                for tok in mentions:
+                    mention_freq[tok] += 1
+        max_common = max(4, int(len(nodes) * 0.20))
+        for nid, mentions in extracted_mentions.items():
+            ts = str(by_id[nid].get("created_at") or "")
+            for tok in mentions:
+                if mention_freq[tok] <= max_common:
+                    files[tok].append((ts, nid))
         for name in sorted(files):
             members = sorted(files[name], key=lambda row: (row[0], row[1]), reverse=True)
             cap = max(2, int(config.GRAPH_FILE_GROUP_MAX))
             members = members[:cap]
             for (_, a), (_, b) in zip(members, members[1:]):
-                add_edge(a, b, "file", confidence=0.5, status="implicit")
+                add_edge(a, b, "file", confidence=0.68 if name in extracted_mentions.get(a, ()) else 0.5, status="implicit")
 
         # Projects/repos: shared repo identity links recent memories.
         projects: Dict[str, List[Tuple[str, str]]] = defaultdict(list)

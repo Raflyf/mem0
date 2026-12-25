@@ -490,15 +490,16 @@ class ExtensionStore:
         self,
         ids: Sequence[str],
         *,
-        threshold: float = 0.72,
-        limit: int = 900,
+        threshold: float = 0.64,
+        limit: int = 2400,
+        per_node: Optional[int] = None,
     ) -> Optional[List[Tuple[str, str, float]]]:
         """Return top embedding-similar memory pairs restricted to ``ids``.
 
-        Uses the pgvector ``vector`` column in ``public.memories``.  Returns
-        ``None`` when the query cannot run (not Postgres / SQL error) so the
-        caller can fall back to lexical similarity, and ``[]`` for a valid
-        query that found no pairs.
+        When ``per_node`` is supplied, selects top neighbors per node first so
+        near-duplicate clusters never starve newer/distinct memories out of the
+        global candidate cap. Uses pgvector ``vector`` in ``public.memories``.
+        Returns ``None`` when unavailable so callers fall back lexically.
         """
         if not self.is_postgres or not ids:
             return None
@@ -514,23 +515,62 @@ class ExtensionStore:
         try:
             with self._pg.connection() as conn:
                 with conn.cursor() as cur:
-                    cur.execute(
-                        """
-                        WITH sel AS (
-                            SELECT id, vector
-                            FROM public.memories
-                            WHERE id = ANY(%s::uuid[]) AND vector IS NOT NULL
+                    if per_node is not None and int(per_node) > 0:
+                        k_per = max(1, min(12, int(per_node) * 2))
+                        cur.execute(
+                            """
+                            WITH sel AS (
+                                SELECT id, vector
+                                FROM public.memories
+                                WHERE id = ANY(%s::uuid[]) AND vector IS NOT NULL
+                            ),
+                            raw_pairs AS (
+                                SELECT a.id AS u, b.id AS v,
+                                       (1.0 - (a.vector <=> b.vector))::float8 AS sim
+                                FROM sel a
+                                JOIN sel b ON a.id < b.id
+                                WHERE (1.0 - (a.vector <=> b.vector)) >= %s
+                            ),
+                            directed AS (
+                                SELECT u AS node_id, u, v, sim FROM raw_pairs
+                                UNION ALL
+                                SELECT v AS node_id, u, v, sim FROM raw_pairs
+                            ),
+                            ranked AS (
+                                SELECT u, v, sim,
+                                       ROW_NUMBER() OVER (
+                                           PARTITION BY node_id
+                                           ORDER BY sim DESC
+                                       ) AS rn
+                                FROM directed
+                            )
+                            SELECT u::text, v::text, MAX(sim)::float8 AS sim
+                            FROM ranked
+                            WHERE rn <= %s
+                            GROUP BY u, v
+                            ORDER BY sim DESC
+                            LIMIT %s
+                            """,
+                            (uuid_ids, float(threshold), k_per, int(limit)),
                         )
-                        SELECT a.id::text, b.id::text,
-                               (1.0 - (a.vector <=> b.vector))::float8 AS sim
-                        FROM sel a
-                        JOIN sel b ON a.id < b.id
-                        WHERE (1.0 - (a.vector <=> b.vector)) >= %s
-                        ORDER BY sim DESC
-                        LIMIT %s
-                        """,
-                        (uuid_ids, float(threshold), int(limit)),
-                    )
+                    else:
+                        cur.execute(
+                            """
+                            WITH sel AS (
+                                SELECT id, vector
+                                FROM public.memories
+                                WHERE id = ANY(%s::uuid[]) AND vector IS NOT NULL
+                            )
+                            SELECT a.id::text, b.id::text,
+                                   (1.0 - (a.vector <=> b.vector))::float8 AS sim
+                            FROM sel a
+                            JOIN sel b ON a.id < b.id
+                            WHERE (1.0 - (a.vector <=> b.vector)) >= %s
+                            ORDER BY sim DESC
+                            LIMIT %s
+                            """,
+                            (uuid_ids, float(threshold), int(limit)),
+                        )
                     rows = cur.fetchall()
             return [(str(r[0]), str(r[1]), float(r[2])) for r in rows]
         except Exception as exc:  # pragma: no cover - requires DB + pgvector

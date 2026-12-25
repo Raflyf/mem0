@@ -3157,6 +3157,7 @@ def graph_view(
             selected_ids,
             threshold=threshold,
             limit=int(ext_config.GRAPH_SIMILAR_CANDIDATES),
+            per_node=int(ext_config.GRAPH_SIMILAR_PER_NODE),
         )
     hidden_count = len(hidden) if principal.get("master") else len(hidden & selected_set)
     return build_graph(

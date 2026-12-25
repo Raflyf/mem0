@@ -47,20 +47,21 @@ class GraphBuilderTests(unittest.TestCase):
     def test_similar_pairs_respect_threshold_and_per_node_cap(self) -> None:
         items = [
             _support.memory(f"m{i}", f"Unique text for node number {i}", updated_at=f"2026-12-20T10:0{i}:00+00:00")
-            for i in range(5)
+            for i in range(6)
         ]
         pairs = [
             ("m0", "m1", 0.95),
             ("m0", "m2", 0.90),
             ("m0", "m3", 0.85),
+            ("m0", "m5", 0.82),
             ("m1", "m4", 0.80),
             ("m2", "m3", 0.40),
         ]
         body = build_graph(items, sim_pairs=pairs, sim_threshold=0.7)
         similar = [e for e in body["edges"] if e["relation"] == "similar"]
-        # m0 keeps two links (m1, m2) and m1 keeps one more link (m4).
-        self.assertEqual(len(similar), 3)
-        self.assertEqual({e["source"] for e in similar} | {e["target"] for e in similar}, {"m0", "m1", "m2", "m4"})
+        # Default GRAPH_SIMILAR_PER_NODE=3: m0 keeps top 3 links (m1, m2, m3), skips m5; m1 also links m4.
+        self.assertEqual(len(similar), 4)
+        self.assertEqual({e["source"] for e in similar} | {e["target"] for e in similar}, {"m0", "m1", "m2", "m3", "m4"})
         for edge in similar:
             self.assertTrue(edge["implicit"])
             self.assertGreaterEqual(edge["confidence"], 0.7)
@@ -68,6 +69,29 @@ class GraphBuilderTests(unittest.TestCase):
 
         no_threshold_hit = build_graph(items, sim_pairs=pairs, sim_threshold=0.99)
         self.assertEqual(no_threshold_hit["edge_count"], 0)
+
+    def test_implicit_file_and_artifact_mentions_link_without_mutating_node_files(self) -> None:
+        items = [
+            _support.memory("a", "Fixed NameError in gateway/llm_proxy.py for local embeddings"),
+            _support.memory("b", "Tuned cooldown defaults in gateway/llm_proxy.py to 90 seconds"),
+            _support.memory("c", "Video #51 (D51KursiKeramatFilm) lighting pass finished"),
+            _support.memory("d", "Audio narration synced for D51KursiKeramatFilm scene 4"),
+            _support.memory("e", "Unrelated note about config.json generic file"),
+            _support.memory("f", "Another note mentioning config.json generic file"),
+        ]
+        body = build_graph(items, sim_pairs=[], include_implicit=True)
+        file_pairs = {
+            frozenset((e["source"], e["target"]))
+            for e in body["edges"]
+            if e["relation"] == "file"
+        }
+        self.assertIn(frozenset(("a", "b")), file_pairs)
+        self.assertIn(frozenset(("c", "d")), file_pairs)
+        # Generic filenames like config.json must be ignored so they don't create hairball links.
+        self.assertNotIn(frozenset(("e", "f")), file_pairs)
+        # node["files"] remains strictly explicit metadata.files (not mutated by mention extraction).
+        for node in body["nodes"]:
+            self.assertEqual(node["files"], [])
 
     def test_lexical_fallback_links_identical_memories(self) -> None:
         items = [

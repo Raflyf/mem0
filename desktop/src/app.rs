@@ -293,6 +293,9 @@ pub struct App {
     pub graph_kind: String,
     pub graph_app: String,
     pub graph_show_labels: bool,
+    pub graph_hidden_rels: std::collections::HashSet<String>,
+    pub graph_hop_depth: u8,
+    pub graph_inspector_hover: Option<String>,
 
     // Memories kind & capture mode filters
     pub mem_kind: String,
@@ -400,6 +403,9 @@ impl App {
             graph_kind: String::new(),
             graph_app: String::new(),
             graph_show_labels: false,
+            graph_hidden_rels: std::collections::HashSet::new(),
+            graph_hop_depth: 2,
+            graph_inspector_hover: None,
             selected_memory: None,
             selected_request: None,
             selected_entity: None,

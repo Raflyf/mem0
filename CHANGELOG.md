@@ -8,6 +8,34 @@ No unreleased changes yet.
 
 ---
 
+## v0.1.9
+
+### Added
+
+- **Obsidian-style Second-Brain Memory Graph (`Graph 4`)**:
+  - **Smooth 1-hop & 2-hop focus choreography (`1-HOP` / `2-HOP` toggle)**: hovering or selecting a neuron smoothly fades unrelated nodes to distant stars, illuminates direct synapses with curved quadratic Bezier arcs and travelling neural pulse signals (paused when `ambient_motion` is off or window is hidden), and glows 2-hop associations.
+  - **Rich floating hover preview card**: shows colored kind header, `app_id`, link count, wrapped memory preview, and per-relation connection breakdown without needing to click first.
+  - **Tactile elastic node dragging**: dragging a node gently pulls its direct connected neighbors along damped springs.
+  - **Non-overlapping hub labels**: top high-degree hub nodes automatically display collision-checked labels even at default zoom; zooming in or toggling `LABELS` reveals more.
+  - **Clickable edge-type legend filter & node-cap selector**: click `SIMILAR`, `SESSION`, `FILE`, `PROJECT`, or `EXPLICIT` in the legend bar to toggle link layers live; cycle `300 MAX` / `500 MAX` / `800 MAX` in the toolbar as your memory vault grows.
+  - **Inspector hover sync**: hovering any connection card inside `NODE DETAIL` highlights that exact target neuron and synapse on the canvas.
+- **Gateway `ext v1.3.0` graph topology upgrade (0 LLM calls, deployed on VPS)**:
+  - Per-node top-k pgvector similarity selection (`ROW_NUMBER() OVER (PARTITION BY node_id)` with single-pass `a.id < b.id`) prevents duplicate clusters from starving newer topics, raising connected coverage from `78.7%` to `93.7%` (`deg0` orphans `64 -> 19` at 300 nodes; `94.8%` connected at 500 nodes) and increasing link density (`244 -> 489` edges at 300 nodes).
+  - Deterministic file/artifact mention linking in `gateway/mem0_ext/graph.py` connects memories touching the same code module or project artifact (`file` edges `0 -> 82` at 300 nodes) without mutating `node.files`.
+
+### Fixed & Performance
+
+- **Eliminated detached outer ring in `desktop/src/graph.rs`**: replaced the `base_r = 420.0` orphan ring with community-aware `app_id` lobe seeding, uniform gentle gravity, weighted synapse springs, and degree-scaled anti-overlap spacing.
+
+### Verification and limits
+
+- `python -m pytest gateway/tests -q`: 91 passed (including per-node cap and implicit artifact linking tests).
+- `cargo clippy --locked --manifest-path desktop/Cargo.toml --all-targets -- -D warnings`: 0 warnings, 0 errors.
+- `cargo test --locked --manifest-path desktop/Cargo.toml`: 23 passed (including orphan integration, curved edge, and edge-bucket tests).
+- Release binary, WiX v5 MSI, portable ZIP, and `SHA256SUMS.txt` published via GitHub Actions.
+
+---
+
 ## v0.1.8
 
 ### Added
@@ -176,7 +204,8 @@ No unreleased changes yet.
 
 | Date (UTC+7) | Desktop Tag | Gateway Ext | Commit / CI |
 | :--- | :--- | :--- | :--- |
-| 2026-12-25 | `v0.1.8` | `ext v1.2.0` | pending CI tag `v0.1.8` |
+| 2026-12-25 | `v0.1.9` | `ext v1.3.0` | pending CI tag `v0.1.9` |
+| 2026-12-25 | `v0.1.8` | `ext v1.2.0` | `e8f09cd` (CI `51715215603`) |
 | 2026-12-24 | `v0.1.7` (unchanged) | `ext v1.2.0` | `fe6a917`, `255b1d4` (VPS deploy) |
 | 2026-12-23 | `v0.1.7` | `ext v1.1.1` | `81261d3`, `7dc08fa` (CI `51385549531`) |
 | 2026-12-23 | `v0.1.6` | `ext v1.0.x` | `0dd3aad`, `fa9287d` (CI `51378927092`) |
