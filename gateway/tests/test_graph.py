@@ -159,6 +159,36 @@ class GraphBuilderTests(unittest.TestCase):
         finally:
             store.close()
 
+    def test_numpy_similarity_helper_ranks_top_neighbors_per_node(self) -> None:
+        store = _support.new_store("graph_np")
+        try:
+            class FakeCursor:
+                def execute(self, _sql, _params):
+                    pass
+
+                def fetchall(self):
+                    return [
+                        ("u1", [1.0, 0.0, 0.0]),
+                        ("u2", [0.98, 0.19, 0.0]),
+                        ("u3", [0.0, 1.0, 0.0]),
+                        ("u4", [0.0, 0.99, 0.14]),
+                    ]
+
+            pairs = store._similar_pairs_numpy(
+                FakeCursor(),
+                ["u1", "u2", "u3", "u4"],
+                threshold=0.8,
+                limit=10,
+                per_node=2,
+            )
+            if pairs is not None:
+                got = {(u, v) for u, v, _ in pairs}
+                self.assertEqual(got, {("u1", "u2"), ("u3", "u4")})
+                for _, _, sim in pairs:
+                    self.assertGreaterEqual(sim, 0.95)
+        finally:
+            store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

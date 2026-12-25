@@ -23,9 +23,13 @@ struct Client {
 
 impl Client {
     fn new(base: &str, key: &str) -> Self {
+        Self::new_with_timeout(base, key, Duration::from_secs(15))
+    }
+
+    fn new_with_timeout(base: &str, key: &str, timeout: Duration) -> Self {
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(4))
-            .timeout(Duration::from_secs(15))
+            .timeout(timeout)
             .build();
         Self {
             base: base.trim_end_matches('/').to_string(),
@@ -487,8 +491,17 @@ pub fn fetch_graph_with(cfg: &Config, params: &GraphParams) -> GraphData {
             ..Default::default()
         };
     }
-    let client = Client::new(&base, &cfg.api_key);
-    let limit = params.limit.clamp(10, 1000);
+    let limit = if params.limit == 0 {
+        0
+    } else {
+        params.limit.clamp(10, 5000)
+    };
+    let timeout = if limit == 0 || limit > 500 {
+        Duration::from_secs(30)
+    } else {
+        Duration::from_secs(15)
+    };
+    let client = Client::new_with_timeout(&base, &cfg.api_key, timeout);
     let path = format!(
         "/v1/graph/?limit={limit}&include_implicit={}&include_declined={}&include_superseded={}",
         params.include_implicit, params.include_declined, params.include_superseded

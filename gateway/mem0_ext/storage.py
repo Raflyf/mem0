@@ -486,6 +486,165 @@ class ExtensionStore:
             LOG.warning("Read-model query failed: %s", str(exc)[:200])
             raise
 
+    def _similar_pairs_numpy(
+        self,
+        cur: Any,
+        uuid_ids: Sequence[str],
+        *,
+        threshold: float,
+        limit: int,
+        per_node: Optional[int],
+    ) -> Optional[List[Tuple[str, str, float]]]:
+        """Exact cosine similarity on selected vectors via BLAS (~0.5s for 1,200 nodes)."""
+        try:
+            import numpy as np  # type: ignore[import-not-found]
+        except Exception:
+            return None
+        cur.execute(
+            """
+            SELECT id::text, vector::real[]
+            FROM public.memories
+            WHERE id = ANY(%s::uuid[]) AND vector IS NOT NULL
+            """,
+            (list(uuid_ids),),
+        )
+        rows = cur.fetchall()
+        if len(rows) < 2:
+            return []
+        dim: Optional[int] = None
+        ids_v: List[str] = []
+        vecs: List[Any] = []
+        for mid, vec in rows:
+            if not vec:
+                continue
+            if dim is None:
+                dim = len(vec)
+            elif len(vec) != dim:
+                continue
+            ids_v.append(str(mid))
+            vecs.append(vec)
+        n = len(ids_v)
+        if n < 2:
+            return []
+        mat = np.asarray(vecs, dtype=np.float32)
+        norms = np.linalg.norm(mat, axis=1, keepdims=True)
+        norms[norms == 0] = 1.0
+        mat /= norms
+        sims = mat @ mat.T
+        np.fill_diagonal(sims, -1.0)
+
+        if per_node is not None and int(per_node) > 0:
+            k_per = max(1, min(12, int(per_node) * 2))
+            k_take = min(k_per, n - 1)
+            if k_take < n - 1:
+                cand_idx = np.argpartition(sims, -k_take, axis=1)[:, -k_take:]
+            else:
+                cand_idx = np.broadcast_to(np.arange(n), (n, n))
+            # Track (max_sim, best_per_node_rank) so rank-0 closest links are never starved.
+            pairs: Dict[Tuple[str, str], Tuple[float, int]] = {}
+            for i in range(n):
+                ui = ids_v[i]
+                row_sims = sims[i]
+                hits = [
+                    (float(row_sims[int(j)]), int(j))
+                    for j in cand_idx[i]
+                    if int(j) != i and float(row_sims[int(j)]) >= threshold
+                ]
+                hits.sort(key=lambda item: item[0], reverse=True)
+                for rank, (sim_val, j) in enumerate(hits[:k_per]):
+                    vj = ids_v[j]
+                    key = (ui, vj) if ui < vj else (vj, ui)
+                    prev = pairs.get(key)
+                    if prev is None:
+                        pairs[key] = (sim_val, rank)
+                    else:
+                        pairs[key] = (max(prev[0], sim_val), min(prev[1], rank))
+            if len(pairs) > limit:
+                kept = sorted(
+                    ((u, v, sv, rk) for (u, v), (sv, rk) in pairs.items()),
+                    key=lambda item: (item[3], -item[2]),
+                )[:limit]
+                kept.sort(key=lambda item: item[2], reverse=True)
+                return [(u, v, sv) for u, v, sv, _ in kept]
+            return sorted(
+                ((u, v, sv) for (u, v), (sv, _) in pairs.items()),
+                key=lambda item: item[2],
+                reverse=True,
+            )
+
+        iu, iv = np.where(np.triu(sims, k=1) >= threshold)
+        if len(iu) == 0:
+            return []
+        vals = sims[iu, iv]
+        if len(vals) > limit:
+            top = np.argpartition(vals, -limit)[-limit:]
+            iu, iv, vals = iu[top], iv[top], vals[top]
+        order = np.argsort(-vals)
+        return [(ids_v[int(iu[idx])], ids_v[int(iv[idx])], float(vals[idx])) for idx in order]
+
+    def _similar_pairs_hnsw(
+        self,
+        conn: Any,
+        uuid_ids: Sequence[str],
+        *,
+        threshold: float,
+        limit: int,
+        per_node: Optional[int],
+    ) -> List[Tuple[str, str, float]]:
+        """O(N log N) pgvector HNSW lateral lookup for very large graphs (>1,600 nodes)."""
+        k_per = max(1, min(12, int(per_node) * 2)) if (per_node is not None and int(per_node) > 0) else 6
+        k_lat = max(9, min(24, k_per + 4))
+        with conn.transaction():
+            with conn.cursor() as cur:
+                cur.execute("SET LOCAL enable_seqscan = off")
+                cur.execute("SET LOCAL hnsw.ef_search = 32")
+                cur.execute(
+                    """
+                    WITH sel AS (
+                        SELECT id, vector
+                        FROM public.memories
+                        WHERE id = ANY(%s::uuid[]) AND vector IS NOT NULL
+                    ),
+                    raw_nn AS (
+                        SELECT
+                            LEAST(a.id, b.id) AS u,
+                            GREATEST(a.id, b.id) AS v,
+                            (1.0 - (a.vector <=> b.vector))::float8 AS sim
+                        FROM sel a
+                        CROSS JOIN LATERAL (
+                            SELECT m.id, m.vector
+                            FROM public.memories m
+                            ORDER BY m.vector <=> a.vector ASC
+                            LIMIT %s
+                        ) b
+                        WHERE b.id <> a.id
+                          AND b.id = ANY(%s::uuid[])
+                          AND (1.0 - (a.vector <=> b.vector)) >= %s
+                    ),
+                    dedup AS (
+                        SELECT u, v, MAX(sim)::float8 AS sim
+                        FROM raw_nn
+                        GROUP BY u, v
+                    ),
+                    ranked AS (
+                        SELECT u, v, sim,
+                               ROW_NUMBER() OVER (PARTITION BY u ORDER BY sim DESC, v) AS ru,
+                               ROW_NUMBER() OVER (PARTITION BY v ORDER BY sim DESC, u) AS rv
+                        FROM dedup
+                    )
+                    SELECT u::text, v::text, sim
+                    FROM ranked
+                    WHERE ru <= %s OR rv <= %s
+                    ORDER BY LEAST(ru, rv) ASC, sim DESC
+                    LIMIT %s
+                    """,
+                    (list(uuid_ids), k_lat, list(uuid_ids), float(threshold), k_per, k_per, int(limit)),
+                )
+                rows = cur.fetchall()
+        out = [(str(r[0]), str(r[1]), float(r[2])) for r in rows]
+        out.sort(key=lambda item: item[2], reverse=True)
+        return out
+
     def similar_memory_pairs(
         self,
         ids: Sequence[str],
@@ -496,9 +655,9 @@ class ExtensionStore:
     ) -> Optional[List[Tuple[str, str, float]]]:
         """Return top embedding-similar memory pairs restricted to ``ids``.
 
-        When ``per_node`` is supplied, selects top neighbors per node first so
-        near-duplicate clusters never starve newer/distinct memories out of the
-        global candidate cap. Uses pgvector ``vector`` in ``public.memories``.
+        Uses BLAS matrix cosine similarity for graphs up to 1,600 nodes (exact
+        within the selected subset, ~0.5s at 1,200 nodes), pgvector HNSW
+        lateral lookup for larger graphs, and exact SQL join as fallback.
         Returns ``None`` when unavailable so callers fall back lexically.
         """
         if not self.is_postgres or not ids:
@@ -514,6 +673,28 @@ class ExtensionStore:
             return []
         try:
             with self._pg.connection() as conn:
+                if len(uuid_ids) <= 1600:
+                    with conn.cursor() as cur:
+                        fast = self._similar_pairs_numpy(
+                            cur,
+                            uuid_ids,
+                            threshold=float(threshold),
+                            limit=int(limit),
+                            per_node=per_node,
+                        )
+                    if fast is not None:
+                        return fast
+                if len(uuid_ids) > 450:
+                    try:
+                        return self._similar_pairs_hnsw(
+                            conn,
+                            uuid_ids,
+                            threshold=float(threshold),
+                            limit=int(limit),
+                            per_node=per_node,
+                        )
+                    except Exception as exc:  # pragma: no cover - depends on HNSW index
+                        LOG.warning("HNSW lateral similar_memory_pairs fallback: %s", str(exc)[:180])
                 with conn.cursor() as cur:
                     if per_node is not None and int(per_node) > 0:
                         k_per = max(1, min(12, int(per_node) * 2))

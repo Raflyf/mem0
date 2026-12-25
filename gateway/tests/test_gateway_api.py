@@ -246,6 +246,20 @@ class GatewayApiTests(unittest.TestCase):
         )
         self.assertEqual(doubled.status_code, 200)
 
+        # limit=0 requests ALL memories (up to GRAPH_MAX_NODES_ALL) with truncated=False.
+        all_resp = self.client.get("/v1/graph/", params={"limit": 0}, headers=_support.AUTH)
+        self.assertEqual(all_resp.status_code, 200)
+        all_body = all_resp.json()
+        self.assertEqual(all_body["node_count"], body["node_count"])
+        self.assertFalse(all_body["truncated"])
+
+        one_resp = self.client.get("/v1/graph/", params={"limit": 1}, headers=_support.AUTH)
+        self.assertEqual(one_resp.status_code, 200)
+        one_body = one_resp.json()
+        self.assertEqual(one_body["node_count"], 1)
+        if body["node_count"] > 1:
+            self.assertTrue(one_body["truncated"])
+
     # ---------------------------------------------------------------- forget
     def test_forget_preview_then_execute(self) -> None:
         preview = self.client.post(

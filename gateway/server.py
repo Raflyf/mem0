@@ -3120,7 +3120,7 @@ def graph_view(
     request: Request,
     user_id: Optional[str] = Query(None),
     app_id: Optional[str] = Query(None),
-    limit: int = Query(300, ge=1, le=1000),
+    limit: int = Query(300, ge=0, le=5000),
     include_declined: bool = Query(False),
     include_implicit: bool = Query(True),
     include_superseded: bool = Query(True),
@@ -3138,14 +3138,17 @@ def graph_view(
     if not include_superseded:
         items = [it for it in items if str(it.get("id") or "") not in hidden]
     sorted_items = _sort_by_time_desc(items)
-    truncated = len(sorted_items) > limit
-    selected = sorted_items[:limit]
+    # limit == 0 requests ALL memories up to the safety ceiling GRAPH_MAX_NODES_ALL.
+    effective_limit = int(ext_config.GRAPH_MAX_NODES_ALL) if limit == 0 else int(limit)
+    truncated = len(sorted_items) > effective_limit
+    selected = sorted_items[:effective_limit]
     selected_ids = [str(it.get("id")) for it in selected if it.get("id")]
     selected_set = set(selected_ids)
     # Fetch scoped relations touching the selected nodes instead of truncating globally.
     relation_rows: List[Dict[str, Any]] = []
     if selected_set:
-        all_rels = _relations.list_relations(limit=500, offset=0).get("results") or []
+        rel_limit = 2000 if (limit == 0 or len(selected_set) > 500) else 500
+        all_rels = _relations.list_relations(limit=rel_limit, offset=0).get("results") or []
         relation_rows = [
             r for r in all_rels
             if str(r.get("src_id") or "") in selected_set and str(r.get("dst_id") or "") in selected_set
@@ -3153,12 +3156,17 @@ def graph_view(
     threshold = float(sim_threshold) if sim_threshold is not None else float(ext_config.GRAPH_SIM_THRESHOLD)
     sim_pairs = None
     if include_implicit and selected_ids:
+        sim_candidates = max(
+            int(ext_config.GRAPH_SIMILAR_CANDIDATES),
+            len(selected_ids) * max(4, int(ext_config.GRAPH_SIMILAR_PER_NODE) * 2),
+        )
         sim_pairs = _ext_store.similar_memory_pairs(
             selected_ids,
             threshold=threshold,
-            limit=int(ext_config.GRAPH_SIMILAR_CANDIDATES),
+            limit=sim_candidates,
             per_node=int(ext_config.GRAPH_SIMILAR_PER_NODE),
         )
+    max_edges = min(4000, max(int(ext_config.GRAPH_MAX_EDGES), int(len(selected_ids) * 2.2)))
     hidden_count = len(hidden) if principal.get("master") else len(hidden & selected_set)
     return build_graph(
         selected,
@@ -3169,6 +3177,7 @@ def graph_view(
         sim_pairs=sim_pairs,
         sim_threshold=threshold,
         truncated=truncated,
+        max_edges=max_edges,
         hidden_total=hidden_count,
     )
 

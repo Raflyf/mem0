@@ -98,9 +98,9 @@ Linux VPS
 ├── deploy/                     Docker Compose stack, Dockerfile, systemd unit, env template
 ├── desktop/                    Native Rust/egui monitor (Windows x64 primary target)
 │   ├── build.rs                Embeds the branded .ico + VERSIONINFO into the EXE
-│   ├── Cargo.toml              mem0-monitor 0.1.9 (eframe 0.38, clipboard + links features)
+│   ├── Cargo.toml              mem0-monitor 0.2.0 (eframe 0.38, clipboard + links features)
 │   └── src/                    api, ambient, config, graph, model, theme, update, widgets, app, views/
-├── gateway/                    Compatibility gateway (server.py), mem0_ext/ (ext v1.3.0), tests/, LLM proxy, env template
+├── gateway/                    Compatibility gateway (server.py), mem0_ext/ (ext v1.3.1), tests/, LLM proxy, env template
 │   └── tests/                  Unit tests, cross-harness contract tests, and live bench_accuracy.py
 ├── packaging/
 │   ├── assets/                 Icon generator + generated mem0.ico / mem0.png
@@ -239,7 +239,7 @@ All `/v1/*`, `/v2/*` and `/v3/*` routes require `Authorization: Bearer <key>`, `
 | `GET /v1/memories/{id}/validity/` | Bi-temporal validity record (`valid_from`, `valid_until`, `superseded_by`, `is_current`) for a memory |
 | `GET /v1/core/`, `GET/PUT/DELETE /v1/core/{block}/` | Bounded self-editable Core Memory blocks (`user_id`, optional `app_id`; `DELETE` requires `delete` scope) |
 | `GET/POST /v1/reflect/` | Deterministic observation clustering across recurring learnings/errors (0 LLM calls) |
-| `GET /v1/graph/`, `GET /v1/audit/`, `GET/POST/DELETE /v1/access/keys/`, `GET /v1/dreaming/status/`, `POST /v1/dreaming/run/` | Relation graph, master-only audit log, hashed scoped API keys and opt-in consolidation worker |
+| `GET /v1/graph/`, `GET /v1/audit/`, `GET/POST/DELETE /v1/access/keys/`, `GET /v1/dreaming/status/`, `POST /v1/dreaming/run/` | Relation graph (`limit=0` loads ALL memories up to `MEM0_GRAPH_MAX_NODES_ALL`), master-only audit log, hashed scoped API keys and opt-in consolidation worker |
 
 Search responses (`ext v1.2.0`) are enriched without extra LLM calls:
 - **Hybrid BM25 + exact-token RRF** (`hybrid_lexical`, default `true`): fuses pgvector hits with exact technical symbol/path/error-code matches while enforcing word-boundary matching for short plain tokens (`<=4` chars).

@@ -31,7 +31,7 @@ def env_csv(name: str, default: str = "") -> List[str]:
     return [item.strip() for item in raw.split(",") if item.strip()]
 
 
-EXTENSION_VERSION = "1.3.0"
+EXTENSION_VERSION = "1.3.1"
 DEFAULT_USER_ID = os.environ.get("MEM0_DEFAULT_USER_ID", "rafly")
 DEFAULT_APP_ID = os.environ.get("MEM0_DEFAULT_APP_ID", "rafly-workspace")
 
@@ -69,6 +69,7 @@ GRAPH_LEXICAL_THRESHOLD = min(1.0, max(0.05, env_float("MEM0_GRAPH_LEXICAL_THRES
 GRAPH_MAX_EDGES = max(0, env_int("MEM0_GRAPH_MAX_EDGES", 1400))
 GRAPH_SIMILAR_PER_NODE = max(0, env_int("MEM0_GRAPH_SIMILAR_PER_NODE", 3))
 GRAPH_SIMILAR_CANDIDATES = max(10, env_int("MEM0_GRAPH_SIMILAR_CANDIDATES", 2400))
+GRAPH_MAX_NODES_ALL = max(1000, env_int("MEM0_GRAPH_MAX_NODES_ALL", 5000))
 GRAPH_FILE_GROUP_MAX = max(2, env_int("MEM0_GRAPH_FILE_GROUP_MAX", 10))
 GRAPH_PROJECT_GROUP_MAX = max(2, env_int("MEM0_GRAPH_PROJECT_GROUP_MAX", 12))
 

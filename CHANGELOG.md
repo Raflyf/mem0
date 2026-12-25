@@ -8,6 +8,33 @@ No unreleased changes yet.
 
 ---
 
+## v0.2.0
+
+### Added
+
+- **`ALL NODES` full-vault graph mode (`limit=0`) + Gateway `ext v1.3.1`**:
+  - Memory Graph scale selector now cycles `300 MAX` -> `500 MAX` -> `800 MAX` -> `ALL NODES` (`limit=0`, uncapped up to `MEM0_GRAPH_MAX_NODES_ALL=5000`), with a 30s graph fetch timeout and wider `25%–600%` zoom range.
+  - Replaced `O(N^2)` Postgres cross-join bottleneck on large graphs in `gateway/mem0_ext/storage.py` with exact BLAS cosine similarity (`<=1,600` nodes, `~0.5s` for `1,160+` memories) and `O(N log N)` pgvector `HNSW LATERAL` lookup (`>1,600` nodes), plus proportional `max_edges` scaling so full-vault graphs stay richly connected without turning into a hairball.
+  - Added a deterministic spatial-grid + cell-centroid force layout (`BTreeMap`) and spatial-grid anti-overlap in `desktop/src/graph.rs` for graphs above `550` nodes, plus adaptive starfield node sizing and fast dimmed-edge rendering so `1,160+` memories lay out and animate smoothly.
+
+### Fixed & Performance
+
+- **Airier widescreen graph spacing (`desktop/src/graph.rs`, `desktop/src/views/graph.rs`)**:
+  - Normalized layout by the 96th-percentile extent (soft-compressing extreme outliers) with stronger repulsion (`2.15x`), calmer spring pull, and degree-aware anti-overlap so dense clusters no longer clump in the center.
+  - Expanded canvas projection horizontally (`up to 1.65x` widescreen aspect) with finer neuron radii (`1.6–6.0px` scaled by density), softer unfocused edges (`52` alpha), and zero idle label clutter until hovering, toggling `LABELS`, or zooming past `215%`.
+- **Non-blocking corner hover HUD (`draw_hover_hud`)**:
+  - Moved the hover detail preview card off the hovered node into a docked top-right corner HUD (automatically flipping to top-left when the pointer is in the top-right quadrant) with a separate right-aligned `LINKS` counter so neighboring nodes and synapses stay completely unobstructed.
+  - Replaced the large on-node hover box with a compact single-line tag below the node, and measured bottom-left edge legend width dynamically to prevent clipping.
+
+### Verification and limits
+
+- `python -m pytest gateway/tests -q`: 92 passed.
+- `cargo clippy --locked --manifest-path desktop/Cargo.toml --all-targets -- -D warnings`: 0 warnings, 0 errors.
+- `cargo test --locked --manifest-path desktop/Cargo.toml`: 24 passed (including 720-node large-graph spatial-grid determinism test).
+- Release binary, WiX v5 MSI, portable ZIP, and `SHA256SUMS.txt` published via GitHub Actions.
+
+---
+
 ## v0.1.9
 
 ### Added
@@ -204,7 +231,8 @@ No unreleased changes yet.
 
 | Date (UTC+7) | Desktop Tag | Gateway Ext | Commit / CI |
 | :--- | :--- | :--- | :--- |
-| 2026-12-25 | `v0.1.9` | `ext v1.3.0` | pending CI tag `v0.1.9` |
+| 2026-12-25 | `v0.2.0` | `ext v1.3.1` | pending CI tag `v0.2.0` |
+| 2026-12-25 | `v0.1.9` | `ext v1.3.0` | `875010c` (CI `51718476414`) |
 | 2026-12-25 | `v0.1.8` | `ext v1.2.0` | `e8f09cd` (CI `51715215603`) |
 | 2026-12-24 | `v0.1.7` (unchanged) | `ext v1.2.0` | `fe6a917`, `255b1d4` (VPS deploy) |
 | 2026-12-23 | `v0.1.7` | `ext v1.1.1` | `81261d3`, `7dc08fa` (CI `51385549531`) |
