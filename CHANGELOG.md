@@ -4,8 +4,18 @@ All notable changes to **Mem0 Monitor (desktop)** and **Gateway Extensions (`mem
 
 ## Unreleased
 
+No unreleased changes yet.
+
+---
+
+## v0.1.8
+
 ### Added
 
+- **`capture_mode` filter & badges in Mem0 Monitor (`Memories 2`)**:
+  - Added a `MODE` dropdown filter alongside `USER`, `AGENT`, `APP`, and `KIND` (included in `CLEAR FILTERS  X`) backed by `memory_capture_mode()` in `desktop/src/model.rs`.
+  - Rendered color-coded `capture_mode` pills (`SELF_LEARNING` accent, `SESSION_DIGEST` gold, `EXCHANGE` cyan, `INCREMENTAL_STEP` dim) directly below the `kind` pill on every ledger row (`58px` row height with dynamic right-side reservation so metadata never overlaps), on live `SEMANTIC` search hit cards, and inside the Memory inspector drawer (wrapped cleanly with timestamp underneath).
+  - Displayed `capture_mode` and `raw_kind` (when normalized by gateway `ext v1.2.0`) in the inspector key-value metadata rows, and updated table header to `KIND / MODE`.
 - **Gateway `ext v1.2.0` accuracy, freshness, and isolation guards** (`fe6a917`, deployed on VPS):
   - `strict_workspace_scope` (`MEM0_EXPAND_WORKSPACE_APP=false` default): stops silent cross-project leakage from other `app_id`s into `rafly-workspace` queries (live `Noise@5` dropped from `31.11%` to `0.00%`).
   - `kind_normalization` (`MEM0_NORMALIZE_MEMORY_KIND=true` default): conservatively reclassifies non-error `error_resolution` entries into `project_learning`, `implementation`, `verification`, or `decision` without mutating `public.memories` (original label kept in `metadata.raw_kind`; live misclass rate dropped from `21.09%` to `0.00%`).
@@ -21,6 +31,13 @@ All notable changes to **Mem0 Monitor (desktop)** and **Gateway Extensions (`mem
 ### Documentation
 
 - Synced `README.md` with `/v1/core*`, `/v1/reflect/`, `/v1/memories/{id}/validity/`, bi-temporal `as_of` queries, and `ext v1.2.0` toggles.
+
+### Verification and limits
+
+- `python -m pytest gateway/tests -q`: 90 passed.
+- `cargo clippy --locked --manifest-path desktop/Cargo.toml --all-targets -- -D warnings`: 0 warnings, 0 errors.
+- `cargo test --locked --manifest-path desktop/Cargo.toml`: 21 passed (including `capture_mode` filter, facet, and fallback tests).
+- Release binary, WiX v5 MSI, portable ZIP, and `SHA256SUMS.txt` published via GitHub Actions.
 
 ---
 
@@ -159,6 +176,7 @@ All notable changes to **Mem0 Monitor (desktop)** and **Gateway Extensions (`mem
 
 | Date (UTC+7) | Desktop Tag | Gateway Ext | Commit / CI |
 | :--- | :--- | :--- | :--- |
+| 2026-12-25 | `v0.1.8` | `ext v1.2.0` | pending CI tag `v0.1.8` |
 | 2026-12-24 | `v0.1.7` (unchanged) | `ext v1.2.0` | `fe6a917`, `255b1d4` (VPS deploy) |
 | 2026-12-23 | `v0.1.7` | `ext v1.1.1` | `81261d3`, `7dc08fa` (CI `51385549531`) |
 | 2026-12-23 | `v0.1.6` | `ext v1.0.x` | `0dd3aad`, `fa9287d` (CI `51378927092`) |

@@ -45,6 +45,7 @@ pub fn memories(app: &mut App, ui: &mut Ui) {
             "app",
         );
         let kinds = facet_options(&[], &app.snap.memories, "kind");
+        let modes = facet_options(&[], &app.snap.memories, "mode");
 
         // Toolbar card
         card().show(ui, |ui| {
@@ -65,6 +66,7 @@ pub fn memories(app: &mut App, ui: &mut Ui) {
                 widgets::combo(ui, "mem_agent", "agent", &mut app.mem_agent, &agents, 140.0);
                 widgets::combo(ui, "mem_app", "app", &mut app.mem_app, &apps, 130.0);
                 widgets::combo(ui, "mem_kind", "kind", &mut app.mem_kind, &kinds, 150.0);
+                widgets::combo(ui, "mem_mode", "mode", &mut app.mem_mode, &modes, 155.0);
             });
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
@@ -102,13 +104,15 @@ pub fn memories(app: &mut App, ui: &mut Ui) {
                         || !app.mem_user.is_empty()
                         || !app.mem_agent.is_empty()
                         || !app.mem_app.is_empty()
-                        || !app.mem_kind.is_empty();
+                        || !app.mem_kind.is_empty()
+                        || !app.mem_mode.is_empty();
                     if dirty && ghost_button(ui, "CLEAR FILTERS  X", false).clicked() {
                         app.mem_search.clear();
                         app.mem_user.clear();
                         app.mem_agent.clear();
                         app.mem_app.clear();
                         app.mem_kind.clear();
+                        app.mem_mode.clear();
                         app.mem_page = 0;
                     }
                 });
@@ -211,6 +215,9 @@ pub fn memories(app: &mut App, ui: &mut Ui) {
                                 ui.horizontal_wrapped(|ui| {
                                     let kind = memory_kind(m);
                                     chip(ui, kind, widgets::kind_color(kind), false);
+                                    if let Some(mode) = memory_capture_mode(m) {
+                                        chip(ui, mode, widgets::capture_mode_color(mode), false);
+                                    }
                                     if let Some(a) = m.app_id.as_deref() {
                                         chip(ui, a, col_dim(), false);
                                     }
@@ -399,6 +406,7 @@ pub fn memories(app: &mut App, ui: &mut Ui) {
             &app.mem_agent,
             &app.mem_app,
             &app.mem_kind,
+            &app.mem_mode,
         );
         sort_memories(&mut items, app.mem_sort);
         let total = items.len();
@@ -422,7 +430,13 @@ pub fn memories(app: &mut App, ui: &mut Ui) {
             let y = head.center().y - 4.0;
             paint_caps(&p, Pos2::new(head.left() + 12.0, y), "time", col_faint());
             paint_caps(&p, Pos2::new(head.left() + 92.0, y), "record", col_faint());
-            paint_caps(&p, Pos2::new(head.right() - 150.0, y), "kind", col_faint());
+            p.text(
+                Pos2::new(head.right() - 12.0, head.center().y),
+                Align2::RIGHT_CENTER,
+                "KIND / MODE",
+                mono_id(8.8),
+                col_faint(),
+            );
 
             if total == 0 {
                 widgets::empty_state(
@@ -463,6 +477,7 @@ fn filtered_count(app: &App) -> usize {
         &app.mem_agent,
         &app.mem_app,
         &app.mem_kind,
+        &app.mem_mode,
     )
     .len()
 }
@@ -555,25 +570,20 @@ pub fn memory_drawer(app: &mut App, ui: &mut Ui) {
                     bottom: 20,
                 })
                 .show(ui, |ui| {
-                    // kind + timestamp
-                    ui.horizontal(|ui| {
+                    // kind + capture_mode badges
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
                         let kind = memory_kind(&m);
                         chip(ui, kind, widgets::kind_color(kind), true);
-                        if let Some(mode) = meta_str(&m, "capture_mode") {
-                            chip(ui, mode, col_dim(), false);
+                        if let Some(mode) = memory_capture_mode(&m) {
+                            chip(ui, mode, widgets::capture_mode_color(mode), false);
                         }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(mono(
-                                fmt_time_hms(m.created_at.as_deref()),
-                                10.6,
-                                col_accent(),
-                            ));
-                        });
                     });
                     ui.add_space(4.0);
                     ui.label(mono(
                         format!(
-                            "{}  /  {}",
+                            "{}  /  {}  /  {}",
+                            fmt_time_hms(m.created_at.as_deref()),
                             fmt_date_time(m.created_at.as_deref()),
                             m.created_at
                                 .as_deref()
@@ -581,7 +591,7 @@ pub fn memory_drawer(app: &mut App, ui: &mut Ui) {
                                 .unwrap_or_else(|| "-".into())
                         ),
                         8.0,
-                        col_faint(),
+                        col_accent_dim(),
                     ));
                     ui.add_space(8.0);
                     hairline(ui);
@@ -674,6 +684,12 @@ pub fn memory_drawer(app: &mut App, ui: &mut Ui) {
                     }
                     if let Some(v) = &m.source {
                         route.push(("source", v.clone()));
+                    }
+                    if let Some(v) = memory_capture_mode(&m) {
+                        route.push(("capture_mode", v.to_string()));
+                    }
+                    if let Some(v) = meta_str(&m, "raw_kind") {
+                        route.push(("raw_kind", v.to_string()));
                     }
                     if let Some(v) = &m.updated_at {
                         route.push(("updated_at", fmt_date_time(Some(v))));

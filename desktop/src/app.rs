@@ -294,8 +294,9 @@ pub struct App {
     pub graph_app: String,
     pub graph_show_labels: bool,
 
-    // Memories kind filter
+    // Memories kind & capture mode filters
     pub mem_kind: String,
+    pub mem_mode: String,
 
     // Appearance
     pub theme: ThemeId,
@@ -370,6 +371,7 @@ impl App {
             mem_sort: MemSort::Newest,
             mem_page: 0,
             mem_kind: String::new(),
+            mem_mode: String::new(),
             theme: active_theme,
             theme_anim: None,
             tab_anim_start: Some(Instant::now()),

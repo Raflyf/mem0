@@ -848,6 +848,13 @@ pub fn memory_kind(memory: &Memory) -> &str {
         .unwrap_or("record")
 }
 
+/// Optional capture mode (`self_learning`, `incremental_step`, `session_digest`, `exchange`).
+pub fn memory_capture_mode(memory: &Memory) -> Option<&str> {
+    meta_str(memory, "capture_mode")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 pub fn metadata_pretty(memory: &Memory) -> String {
     serde_json::to_string_pretty(&memory.metadata).unwrap_or_else(|_| "{}".to_string())
 }
@@ -887,6 +894,7 @@ pub fn filter_memories<'a>(
     agent: &str,
     app: &str,
     kind: &str,
+    mode: &str,
 ) -> Vec<&'a Memory> {
     let needle = search.trim().to_lowercase();
     memories
@@ -902,6 +910,9 @@ pub fn filter_memories<'a>(
                 return false;
             }
             if !kind.is_empty() && memory_kind(m) != kind {
+                return false;
+            }
+            if !mode.is_empty() && memory_capture_mode(m) != Some(mode) {
                 return false;
             }
             if needle.is_empty() {
@@ -1075,6 +1086,7 @@ pub fn facet_options(facets: &[Facet], memories: &[Memory], field: &str) -> Vec<
             "agent" => m.agent_id.as_deref(),
             "app" => m.app_id.as_deref(),
             "kind" => Some(memory_kind(m)),
+            "mode" => memory_capture_mode(m),
             _ => None,
         };
         if let Some(v) = value {
@@ -1117,6 +1129,8 @@ mod tests {
 
     #[test]
     fn filters_and_sorts_memories() {
+        let mut self_learned = mem("c", "recovered from tool error", "2026-12-19T12:00:00Z", "u1");
+        self_learned.metadata = json!({"kind": "error_resolution", "capture_mode": "self_learning"});
         let items = vec![
             mem("a", "short note", "2026-12-19T10:00:00Z", "u1"),
             mem(
@@ -1125,24 +1139,45 @@ mod tests {
                 "2026-12-19T11:00:00Z",
                 "u2",
             ),
+            self_learned,
         ];
-        let mut found = filter_memories(&items, "longer", "", "", "", "");
+        let mut found = filter_memories(&items, "longer", "", "", "", "", "");
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].id, "b");
-        assert_eq!(filter_memories(&items, "", "u1", "", "", "").len(), 1);
+        assert_eq!(filter_memories(&items, "", "u1", "", "", "", "").len(), 2);
         assert_eq!(
-            filter_memories(&items, "", "u1", "opencode", "demo", "").len(),
+            filter_memories(&items, "", "u1", "opencode", "demo", "", "").len(),
+            2
+        );
+        assert_eq!(
+            filter_memories(&items, "", "", "", "", "auto_capture", "").len(),
+            2
+        );
+        assert_eq!(filter_memories(&items, "", "", "", "", "decision", "").len(), 0);
+        assert_eq!(
+            filter_memories(&items, "", "", "", "", "", "self_learning")
+                .iter()
+                .map(|m| m.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["c"]
+        );
+        assert_eq!(
+            filter_memories(&items, "", "", "", "", "error_resolution", "self_learning").len(),
             1
         );
         assert_eq!(
-            filter_memories(&items, "", "", "", "", "auto_capture").len(),
-            2
+            filter_memories(&items, "", "", "", "", "auto_capture", "self_learning").len(),
+            0
         );
-        assert_eq!(filter_memories(&items, "", "", "", "", "decision").len(), 0);
+        assert_eq!(
+            facet_options(&[], &items, "mode"),
+            vec!["self_learning".to_string()]
+        );
+        found = filter_memories(&items, "", "", "", "", "", "");
         sort_memories(&mut found, MemSort::Longest);
-        found = filter_memories(&items, "", "", "", "", "");
-        sort_memories(&mut found, MemSort::Newest);
         assert_eq!(found[0].id, "b");
+        sort_memories(&mut found, MemSort::Newest);
+        assert_eq!(found[0].id, "c");
         sort_memories(&mut found, MemSort::Shortest);
         assert_eq!(found[0].id, "a");
     }
@@ -1213,10 +1248,12 @@ mod tests {
         assert_eq!(memory_kind(&m), "auto_capture");
         m.metadata = json!({"kind": "project_learning", "type": "auto_capture"});
         assert_eq!(memory_kind(&m), "project_learning");
-        m.metadata = json!({"kind": "", "type": "verification"});
+        m.metadata = json!({"kind": "", "type": "verification", "capture_mode": "  "});
         assert_eq!(memory_kind(&m), "verification");
-        m.metadata = json!({});
+        assert_eq!(memory_capture_mode(&m), None);
+        m.metadata = json!({"capture_mode": "self_learning"});
         assert_eq!(memory_kind(&m), "record");
+        assert_eq!(memory_capture_mode(&m), Some("self_learning"));
         let options = facet_options(&[], &[m], "kind");
         assert_eq!(options, vec!["record".to_string()]);
     }

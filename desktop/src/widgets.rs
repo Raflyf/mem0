@@ -22,6 +22,16 @@ pub fn kind_color(kind: &str) -> Color32 {
     }
 }
 
+pub fn capture_mode_color(mode: &str) -> Color32 {
+    match mode {
+        "self_learning" => col_accent(),
+        "session_digest" => col_gold(),
+        "exchange" => col_cyan(),
+        "incremental_step" => col_dim(),
+        _ => col_dim(),
+    }
+}
+
 pub fn status_color(code: u16) -> Color32 {
     match code {
         200..=299 => col_mint(),
@@ -292,10 +302,10 @@ pub fn entity_row(ui: &mut Ui, e: &Entity, max_count: u64) -> Response {
     resp
 }
 
-/// Full memory ledger row (56px tall): time block, record text, metadata and kind pill.
+/// Full memory ledger row (58px tall): time block, record text, metadata, kind and capture_mode pills.
 pub fn memory_row(ui: &mut Ui, m: &Memory, selected: bool) -> Response {
     let w = ui.available_width();
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 56.0), Sense::click());
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 58.0), Sense::click());
     let hover_t = anim_bool(ui.ctx(), resp.id.with("hover"), resp.hovered(), 0.13);
     let sel_t = anim_bool(ui.ctx(), resp.id.with("sel"), selected, 0.18);
     if resp.hovered() {
@@ -345,17 +355,29 @@ pub fn memory_row(ui: &mut Ui, m: &Memory, selected: bool) -> Response {
         Rangef::new(rect.top() + 10.0, rect.bottom() - 10.0),
         Stroke::new(1.0, col_rule_soft()),
     );
-    let kind = meta_str(m, "kind")
-        .or_else(|| meta_str(m, "type"))
-        .unwrap_or("record");
+    let kind = memory_kind(m);
     let pw = pill_width(&p, kind);
     paint_pill(
         &p,
-        egui::pos2(rect.right() - 12.0 - pw, rect.top() + 11.0),
+        egui::pos2(rect.right() - 12.0 - pw, rect.top() + 9.0),
         kind,
         kind_color(kind),
         selected,
     );
+    let mode = memory_capture_mode(m);
+    let mode_reserve = if let Some(cm) = mode {
+        let mw = pill_width(&p, cm);
+        paint_pill(
+            &p,
+            egui::pos2(rect.right() - 12.0 - mw, rect.top() + 31.0),
+            cm,
+            capture_mode_color(cm),
+            false,
+        );
+        mw + 10.0
+    } else {
+        0.0
+    };
     let text_x = rect.left() + 92.0;
     let text_w = (rect.right() - 12.0 - pw - 10.0 - text_x).max(80.0);
     p.text(
@@ -378,13 +400,11 @@ pub fn memory_row(ui: &mut Ui, m: &Memory, selected: bool) -> Response {
     if let Some(v) = meta_str(m, "session_id") {
         parts.push(format!("session {}", truncate(v, 16)));
     }
+    let meta_w = (rect.right() - 12.0 - mode_reserve - text_x).max(80.0);
     p.text(
-        egui::pos2(text_x, rect.top() + 38.0),
+        egui::pos2(text_x, rect.top() + 39.0),
         Align2::LEFT_CENTER,
-        truncate(
-            &parts.join("  /  "),
-            fit_chars(rect.right() - 12.0 - text_x, 9.0),
-        ),
+        truncate(&parts.join("  /  "), fit_chars(meta_w, 9.0)),
         mono_id(8.9),
         col_faint(),
     );

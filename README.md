@@ -98,7 +98,7 @@ Linux VPS
 ├── deploy/                     Docker Compose stack, Dockerfile, systemd unit, env template
 ├── desktop/                    Native Rust/egui monitor (Windows x64 primary target)
 │   ├── build.rs                Embeds the branded .ico + VERSIONINFO into the EXE
-│   ├── Cargo.toml              mem0-monitor 0.1.7 (eframe 0.38, clipboard + links features)
+│   ├── Cargo.toml              mem0-monitor 0.1.8 (eframe 0.38, clipboard + links features)
 │   └── src/                    api, ambient, config, graph, model, theme, update, widgets, app, views/
 ├── gateway/                    Compatibility gateway (server.py), mem0_ext/ (ext v1.2.0), tests/, LLM proxy, env template
 │   └── tests/                  Unit tests, cross-harness contract tests, and live bench_accuracy.py
