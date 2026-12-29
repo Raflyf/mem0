@@ -39,6 +39,7 @@ from typing import Any, Dict, Iterable, List, Optional
 
 import httpx
 from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request, Response
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
 
 # Local extension package (copied next to server.py on the VPS).
@@ -450,6 +451,7 @@ app = FastAPI(
     ),
     version=APP_VERSION,
 )
+app.add_middleware(GZipMiddleware, minimum_size=1024)
 
 _client = httpx.Client(
     base_url=UPSTREAM_URL,
@@ -2284,7 +2286,7 @@ def list_memories(request: Request, body: Optional[Dict[str, Any]] = Body(defaul
     page_size: Optional[int] = None
     raw_page_size = request.query_params.get("page_size")
     if raw_page_size is not None:
-        page_size = _clamp_limit(raw_page_size, default=100, maximum=100)
+        page_size = _clamp_limit(raw_page_size, default=100, maximum=1000)
     limit = _clamp_limit(
         request.query_params.get("limit")
         or request.query_params.get("top_k")
@@ -2292,7 +2294,7 @@ def list_memories(request: Request, body: Optional[Dict[str, Any]] = Body(defaul
         or b.get("top_k")
         or (page_size or 200),
         default=200,
-        maximum=1000,
+        maximum=5000,
     )
 
     all_items = _read_all_memories()
@@ -2515,7 +2517,7 @@ def list_entities(request: Request):
     raw_page_size = request.query_params.get("page_size")
     if raw_page_size is None:
         return {"count": total, "total": total, "next": None, "previous": None, "results": results}
-    page_size = _clamp_limit(raw_page_size, default=50, maximum=100)
+    page_size = _clamp_limit(raw_page_size, default=50, maximum=500)
     start = (page - 1) * page_size
     sliced = results[start : start + page_size]
     return {

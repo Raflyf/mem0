@@ -45,6 +45,10 @@ class GatewayApiTests(unittest.TestCase):
     def test_list_memories_paginates_beyond_upstream_cap(self) -> None:
         res = self.client.get("/v1/memories/", params={"page_size": 2, "page": 2}, headers=_support.AUTH)
         self.assertEqual(res.status_code, 200)
+        large = self.client.get("/v1/memories/", params={"page_size": 500, "page": 1}, headers=_support.AUTH)
+        self.assertEqual(large.status_code, 200)
+        self.assertEqual(large.json()["count"], large.json()["total"])
+        self.assertIsNone(large.json()["next"])
         body = res.json()
         self.assertEqual(body["total"], 6)
         self.assertEqual(body["count"], 2)

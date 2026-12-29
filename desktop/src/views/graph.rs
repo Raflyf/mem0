@@ -153,18 +153,17 @@ fn node_matches(node: &GraphNode, query: &str, kind: &str, app_filter: &str) -> 
 fn node_radius_for(degree: u32, total_nodes: usize) -> f32 {
     let base = (2.1 + (degree as f32).sqrt() * 1.12).clamp(2.2, 6.0);
     let density = if total_nodes > 400 {
-        (400.0 / total_nodes as f32).sqrt().clamp(0.66, 1.0)
+        (400.0 / total_nodes as f32).powf(0.45).clamp(0.46, 1.0)
     } else {
         1.0
     };
-    (base * density).max(1.6)
+    (base * density).max(1.25)
 }
 
+/// Strictly isotropic (1:1) screen projection so the galaxy stays genuinely circular.
 fn graph_scales(rect: Rect, zoom: f32) -> (f32, f32) {
-    let base_y = (rect.height() * 0.45).max(40.0);
-    let aspect = (rect.width() / rect.height().max(1.0)).clamp(1.0, 1.65);
-    let base_x = (base_y * aspect).min((rect.width() * 0.46).max(40.0));
-    (base_x * zoom, base_y * zoom)
+    let base = (rect.width().min(rect.height()) * 0.455).max(40.0);
+    (base * zoom, base * zoom)
 }
 
 fn quadratic_ctrl(a: Pos2, b: Pos2, bend_sign: f32) -> Pos2 {
@@ -486,7 +485,7 @@ pub fn graph_view(app: &mut App, ui: &mut Ui) {
             }
 
             // Main body: graph canvas + optional inline node inspector.
-            let avail_h = (ui.available_height() - 4.0).max(260.0);
+            let avail_h = (ui.available_height() - 4.0).max(224.0);
             let total_w = ui.available_width();
             let show_inspector = app.selected_memory.is_none()
                 && app.graph_selected.as_deref().is_some_and(|id| {
@@ -515,7 +514,7 @@ pub fn graph_view(app: &mut App, ui: &mut Ui) {
                         .corner_radius(CornerRadius::same(8))
                         .inner_margin(Margin::same(0))
                         .show(ui, |ui| {
-                            let size = Vec2::new(canvas_w - 2.0, (avail_h - 2.0).max(280.0));
+                            let size = Vec2::new(canvas_w - 2.0, (avail_h - 2.0).max(220.0));
                             let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
                             draw_graph(app, ui, rect, &resp, &matched, node_filter_active);
                         });
@@ -544,7 +543,7 @@ pub fn graph_view(app: &mut App, ui: &mut Ui) {
                     if let Some(&(wx, wy)) = app.graph.pos.get(idx) {
                         let c_rect = Rect::from_min_size(
                             Pos2::ZERO,
-                            Vec2::new(canvas_w - 2.0, (avail_h - 2.0).max(280.0)),
+                            Vec2::new(canvas_w - 2.0, (avail_h - 2.0).max(220.0)),
                         );
                         let (sx, sy) = graph_scales(c_rect, app.graph_zoom);
                         app.graph_pan = (-wx * sx, -wy * sy);
@@ -857,9 +856,9 @@ fn draw_graph(
                 12.0
             }
         } else if edge.implicit {
-            52.0
+            if n > 900 { 26.0 } else { 50.0 }
         } else {
-            155.0
+            if n > 900 { 118.0 } else { 155.0 }
         };
         let (target_alpha, width) = if is_inspector_pair {
             (250.0_f32, 2.4_f32)
@@ -928,8 +927,17 @@ fn draw_graph(
         } else if is_hovered {
             r += 1.5;
         }
+        let dense_starfield = n > 850 && app.graph_zoom < 1.35;
         let is_matched = !filter_active || matched.get(i).copied().unwrap_or(true);
-        let base_alpha: f32 = if is_matched { 236.0 } else { 36.0 };
+        let base_alpha: f32 = if is_matched {
+            if dense_starfield && degrees[i] < 4 {
+                202.0
+            } else {
+                236.0
+            }
+        } else {
+            34.0
+        };
         let focused_alpha: f32 = if is_selected || is_hovered || is_insp_hov {
             255.0
         } else if hop_dist[i] == 1 && is_matched {
@@ -969,18 +977,19 @@ fn draw_graph(
 
         if node.superseded {
             p.circle_filled(sp, r, tint(col_surface(), alpha));
-            p.circle_stroke(sp, r, Stroke::new(1.6, tint(col, alpha)));
+            p.circle_stroke(sp, r, Stroke::new(1.4, tint(col, alpha)));
         } else {
             p.circle_filled(sp, r, tint(col, alpha));
-            if alpha > 90 {
+            let draw_rim = is_selected || is_hovered || is_insp_hov || !dense_starfield;
+            if alpha > 90 && draw_rim {
                 p.circle_stroke(sp, r, Stroke::new(1.0, tint(rim_col, alpha)));
-                if degrees[i] >= 3 || is_hovered || is_selected {
-                    p.circle_filled(
-                        Pos2::new(sp.x - r * 0.22, sp.y - r * 0.22),
-                        (r * 0.30).max(1.0),
-                        Color32::from_rgba_unmultiplied(255, 255, 255, alpha / 3),
-                    );
-                }
+            }
+            if alpha > 90 && (degrees[i] >= 3 && !dense_starfield || is_hovered || is_selected) {
+                p.circle_filled(
+                    Pos2::new(sp.x - r * 0.22, sp.y - r * 0.22),
+                    (r * 0.30).max(1.0),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, alpha / 3),
+                );
             }
         }
     }

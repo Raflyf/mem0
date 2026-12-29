@@ -8,6 +8,28 @@ No unreleased changes yet.
 
 ---
 
+## v0.2.1
+
+### Fixed & Performance
+
+- **Snapshot cap raised & sync accelerated (`desktop/src/api.rs`, `gateway/server.py` `ext v1.3.2`)**:
+  - Raised `/v1/memories/` max `page_size` from `100` to `1000` (and `/v1/entities/` to `500`), added `GZipMiddleware(minimum_size=1024)` paired with `ureq` `gzip` feature (~6.4x smaller wire payloads: `220 KB` gzipped per 1,000 memories), and bumped desktop snapshot paging to `100 x 1000` (`100,000` memories max, `30s` page timeout, `45s` `ALL` graph timeout) so `2,550+` memories load in `3` fast requests with zero `cap reached` banner.
+- **Circular, airy `ALL NODES` memory graph (`desktop/src/graph.rs`, `desktop/src/views/graph.rs`)**:
+  - Switched `graph_scales()` from `1.65x` stretched ellipse to strictly isotropic `1:1` circular scaling so the galaxy stays genuinely round (`bulat`) at every aspect ratio.
+  - Replaced box-extent normalization and bimodal app-lobe seeding with golden-angle hub-centered sunflower seeding, damped short-range repulsion (`1 / (d * (1 + d / cutoff))`), degree-weighted central gravity, and Euclidean radial normalization — eliminating both the hollow center and outer-rim pile-up at `2,550+` nodes.
+  - Scaled dense starfield node radii down (`1.25–3.4px`), removed heavy dark outlines when zoomed out (`>850` nodes, `zoom < 1.35`), softened unfocused edges (`26` alpha), and aligned canvas min height (`220px`) to prevent bottom legend clipping.
+- **VPS hybrid incremental + chunked offsite backup (deployed outside this repo in `chat-bot-rebuild/scripts/mem0-vps/`)**:
+  - Weekly full base (`<= 35 MiB` chunks + atomic `.manifest.json`) + daily cumulative row-level delta (`public.memories` / `memories_entities` changes & deletes only, `~3 MiB/day` instead of `54 MiB/day`), tiered + `700 MiB` byte-budget Supabase retention, and updated `mem0-restore-drill.py` verified end-to-end against Supabase Storage.
+
+### Verification and limits
+
+- `python -m pytest gateway/tests -q`: 92 passed (including `page_size=500` pagination test).
+- `cargo clippy --locked --manifest-path desktop/Cargo.toml --all-targets -- -D warnings`: 0 warnings, 0 errors.
+- `cargo test --locked --manifest-path desktop/Cargo.toml`: 24 passed (including circular symmetry & non-rim-clustering assertions on 720-node graph).
+- Release binary, WiX v5 MSI, portable ZIP, and `SHA256SUMS.txt` published via GitHub Actions.
+
+---
+
 ## v0.2.0
 
 ### Added
@@ -231,7 +253,8 @@ No unreleased changes yet.
 
 | Date (UTC+7) | Desktop Tag | Gateway Ext | Commit / CI |
 | :--- | :--- | :--- | :--- |
-| 2026-12-25 | `v0.2.0` | `ext v1.3.1` | pending CI tag `v0.2.0` |
+| 2026-12-29 | `v0.2.1` | `ext v1.3.2` | pending CI tag `v0.2.1` |
+| 2026-12-25 | `v0.2.0` | `ext v1.3.1` | `b8ffb20` (CI `51721911846`) |
 | 2026-12-25 | `v0.1.9` | `ext v1.3.0` | `875010c` (CI `51718476414`) |
 | 2026-12-25 | `v0.1.8` | `ext v1.2.0` | `e8f09cd` (CI `51715215603`) |
 | 2026-12-24 | `v0.1.7` (unchanged) | `ext v1.2.0` | `fe6a917`, `255b1d4` (VPS deploy) |

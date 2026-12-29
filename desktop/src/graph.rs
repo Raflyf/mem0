@@ -71,8 +71,7 @@ pub fn layout(nodes: &[GraphNode], edges: &[GraphEdge]) -> Vec<(f32, f32)> {
         degree[b] += 1;
     }
 
-    // Group nodes by app_id into organic constellation lobes instead of
-    // throwing degree-0 nodes into a detached outer ring.
+    // Group nodes by app_id for subtle angular clustering (without splitting the galaxy).
     let mut app_names: Vec<String> = Vec::new();
     let mut app_lookup: HashMap<String, usize> = HashMap::new();
     let mut node_app: Vec<usize> = Vec::with_capacity(n);
@@ -94,7 +93,6 @@ pub fn layout(nodes: &[GraphNode], edges: &[GraphEdge]) -> Vec<(f32, f32)> {
         };
         node_app.push(idx);
     }
-    // Sort app indices deterministically so lobe placement does not jump.
     let mut sorted_apps = app_names.clone();
     sorted_apps.sort();
     let mut app_rank: Vec<usize> = vec![0; app_names.len()];
@@ -102,36 +100,34 @@ pub fn layout(nodes: &[GraphNode], edges: &[GraphEdge]) -> Vec<(f32, f32)> {
         app_rank[i] = sorted_apps.iter().position(|s| s == name).unwrap_or(i);
     }
     let lobe_count = sorted_apps.len().max(1);
-    let lobe_orbit = if lobe_count > 1 { 320.0_f32 } else { 0.0_f32 };
 
-    // Seed positions on an airy multi-lobe galaxy spiral keyed by node id.
+    // Seed positions on an isotropic golden-angle sunflower disk: hubs start near
+    // the luminous center and lower-degree/orphan nodes radiate smoothly outward.
+    let width = 1800.0_f32.max((n as f32).sqrt() * 105.0);
+    let k = (width * width / n as f32).sqrt().max(78.0);
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| degree[b].cmp(&degree[a]).then_with(|| nodes[a].id.cmp(&nodes[b].id)));
     let mut pos: Vec<(f32, f32)> = vec![(0.0, 0.0); n];
     let golden = 2.399_963_2_f32;
-    for (i, node) in nodes.iter().enumerate() {
+    let init_r = (n as f32).sqrt() * k * 0.62;
+    for (rank, &i) in order.iter().enumerate() {
+        let radial = ((rank as f32 + 0.5) / n as f32).sqrt() * init_r;
         let sector = app_rank[node_app[i]] as f32 / lobe_count as f32 * TAU;
-        let lobe_cx = lobe_orbit * sector.cos();
-        let lobe_cy = lobe_orbit * sector.sin();
-        let local_angle = hash_unit(&node.id) * TAU + i as f32 * golden * 0.17;
-        let jitter = hash_unit(&node.label).sqrt();
-        let local_r = if degree[i] == 0 {
-            165.0 + 240.0 * jitter + 14.0 * (i as f32).sqrt()
-        } else {
-            48.0 + 260.0 * jitter + 18.0 * (i as f32).sqrt()
-        };
-        pos[i] = (
-            lobe_cx + local_r * local_angle.cos(),
-            lobe_cy + local_r * local_angle.sin(),
-        );
+        let angle = rank as f32 * golden + sector * 0.12 + hash_unit(&nodes[i].id) * 0.25;
+        pos[i] = (radial * angle.cos(), radial * angle.sin());
     }
 
-    // Generous Fruchterman-Reingold forces so clusters spread cleanly and links stay visible.
-    let width = 2200.0_f32.max((n as f32).sqrt() * 118.0);
-    let k = (width * width / n as f32).sqrt().max(88.0);
-    let gravity = 0.0068_f32;
-    let iterations = if n > 900 {
-        88
+    // Damped Fruchterman-Reingold forces: strong short-range separation with inverse-square
+    // far-field falloff prevents large ALL graphs from crushing nodes onto the outer rim.
+    let gravity = if n > 900 { 0.032_f32 } else { 0.018_f32 };
+    let cutoff = k * 2.8;
+    let rep_scale = if n > 900 { 1.45_f32 } else { 1.95_f32 };
+    let iterations = if n > 1400 {
+        76
+    } else if n > 900 {
+        92
     } else if n > 550 {
-        110
+        112
     } else if n > 420 {
         130
     } else if n > 220 {
@@ -146,11 +142,10 @@ pub fn layout(nodes: &[GraphNode], edges: &[GraphEdge]) -> Vec<(f32, f32)> {
         for slot in disp.iter_mut() {
             *slot = (0.0, 0.0);
         }
-        // Strong pairwise repulsion keeps every node clearly separated.
         // For large ALL-mode graphs (>550 nodes), use a deterministic spatial
-        // grid (exact 3x3 near-field + cell-centroid far-field) to stay fast.
+        // grid (exact 3x3 near-field + attenuated cell-centroid far-field).
         if n > 550 {
-            let cell = (k * 3.4).max(160.0);
+            let cell = (k * 3.0).max(160.0);
             let inv_cell = 1.0 / cell;
             let mut grid: BTreeMap<(i32, i32), Vec<usize>> = BTreeMap::new();
             let mut node_cell: Vec<(i32, i32)> = Vec::with_capacity(n);
@@ -166,7 +161,7 @@ pub fn layout(nodes: &[GraphNode], edges: &[GraphEdge]) -> Vec<(f32, f32)> {
                 let mut sy = 0.0_f32;
                 let mut mass = 0.0_f32;
                 for &idx in members {
-                    let w = 1.0 + 0.075 * degree[idx].min(10) as f32;
+                    let w = 1.0 + 0.06 * degree[idx].min(10) as f32;
                     sx += pos[idx].0 * w;
                     sy += pos[idx].1 * w;
                     mass += w;
@@ -193,8 +188,9 @@ pub fn layout(nodes: &[GraphNode], edges: &[GraphEdge]) -> Vec<(f32, f32)> {
                                     dy = 0.01 + hash_unit(&nodes[j].id) * 0.02;
                                     dist = (dx * dx + dy * dy).sqrt().max(0.01);
                                 }
-                                let hub_factor = 1.0 + 0.075 * (deg_i + degree[j].min(10) as f32);
-                                let force = (k * k * 2.15 * hub_factor) / dist;
+                                let hub_factor = 1.0 + 0.06 * (deg_i + degree[j].min(10) as f32);
+                                let force =
+                                    (k * k * rep_scale * hub_factor) / (dist * (1.0 + dist / cutoff));
                                 let fx = dx / dist * force;
                                 let fy = dy / dist * force;
                                 disp[i].0 += fx;
@@ -205,7 +201,7 @@ pub fn layout(nodes: &[GraphNode], edges: &[GraphEdge]) -> Vec<(f32, f32)> {
                         }
                     }
                 }
-                let self_w = 1.0 + 0.075 * deg_i;
+                let self_w = 1.0 + 0.06 * deg_i;
                 for &((ox, oy), cx, cy, mass) in &centroids {
                     if (ox - gx).abs() <= 1 && (oy - gy).abs() <= 1 {
                         continue;
@@ -213,7 +209,8 @@ pub fn layout(nodes: &[GraphNode], edges: &[GraphEdge]) -> Vec<(f32, f32)> {
                     let dx = pos[i].0 - cx;
                     let dy = pos[i].1 - cy;
                     let dist = (dx * dx + dy * dy).sqrt().max(cell * 0.5);
-                    let force = (k * k * 2.15 * mass * self_w) / dist;
+                    let force =
+                        (k * k * (rep_scale * 0.36) * mass * self_w) / (dist * (1.0 + dist / cutoff));
                     disp[i].0 += dx / dist * force;
                     disp[i].1 += dy / dist * force;
                 }
@@ -230,8 +227,8 @@ pub fn layout(nodes: &[GraphNode], edges: &[GraphEdge]) -> Vec<(f32, f32)> {
                         dy = 0.01 + hash_unit(&nodes[j].id) * 0.02;
                         dist = (dx * dx + dy * dy).sqrt().max(0.01);
                     }
-                    let hub_factor = 1.0 + 0.075 * (deg_i + degree[j].min(10) as f32);
-                    let force = (k * k * 2.15 * hub_factor) / dist;
+                    let hub_factor = 1.0 + 0.06 * (deg_i + degree[j].min(10) as f32);
+                    let force = (k * k * rep_scale * hub_factor) / (dist * (1.0 + dist / cutoff));
                     let fx = dx / dist * force;
                     let fy = dy / dist * force;
                     disp[i].0 += fx;
@@ -241,12 +238,13 @@ pub fn layout(nodes: &[GraphNode], edges: &[GraphEdge]) -> Vec<(f32, f32)> {
                 }
             }
         }
-        // Calmer spring attraction keeps clusters airy instead of collapsing into dense balls.
+        // Balanced spring attraction keeps related nodes clustered without collapsing into one ball.
+        let max_spring = k * 5.0;
         for &(a, b, weight) in &links {
             let dx = pos[a].0 - pos[b].0;
             let dy = pos[a].1 - pos[b].1;
             let dist = (dx * dx + dy * dy).sqrt().max(0.01);
-            let force = (dist * dist) / (k * 2.05) * (weight * 0.78);
+            let force = ((dist * dist) / (k * 1.95) * (weight * 0.85)).min(max_spring);
             let fx = dx / dist * force;
             let fy = dy / dist * force;
             disp[a].0 -= fx;
@@ -254,9 +252,9 @@ pub fn layout(nodes: &[GraphNode], edges: &[GraphEdge]) -> Vec<(f32, f32)> {
             disp[b].0 += fx;
             disp[b].1 += fy;
         }
-        // Soft early-stage app-lobe cohesion so same-project memories cluster organically.
-        let lobe_pull = if lobe_count > 1 && iter < iterations / 2 {
-            0.0028 * k
+        // Mild early-stage app cohesion keeps same-project memories gently grouped.
+        let lobe_pull = if lobe_count > 1 && iter < iterations / 3 {
+            0.0018 * k
         } else {
             0.0
         };
@@ -278,15 +276,16 @@ pub fn layout(nodes: &[GraphNode], edges: &[GraphEdge]) -> Vec<(f32, f32)> {
                 }
             }
         }
-        // Uniform gentle center gravity keeps isolated nodes integrated rather than ringed.
+        // Degree-weighted central gravity pulls hubs gently inward and keeps the cloud round.
         for i in 0..n {
-            let g = if degree[i] == 0 {
-                gravity * 1.05
+            let deg_w = if degree[i] == 0 {
+                0.92
             } else {
-                gravity
+                1.0 + 0.14 * (degree[i].min(12) as f32)
             };
-            disp[i].0 -= pos[i].0 * g * k;
-            disp[i].1 -= pos[i].1 * g * k;
+            let g = gravity * deg_w * k;
+            disp[i].0 -= pos[i].0 * g;
+            disp[i].1 -= pos[i].1 * g;
         }
         let cool = 1.0 - (iter as f32 / iterations as f32) * 0.9;
         for i in 0..n {
@@ -297,14 +296,27 @@ pub fn layout(nodes: &[GraphNode], edges: &[GraphEdge]) -> Vec<(f32, f32)> {
             pos[i].0 += disp[i].0 / len * step;
             pos[i].1 += disp[i].1 / len * step;
         }
-        temp *= 0.986;
+        temp *= 0.985;
     }
 
-    // Stronger degree-aware anti-overlap relaxation so nodes never stack or touch.
-    let base_sep = k * 1.08;
-    let relax_passes = if n > 550 { 22 } else { 34 };
+    // Light degree-aware anti-overlap relaxation (kept compact at large N to avoid hexagonal rim packing).
+    let base_sep = if n > 900 {
+        k * 0.42
+    } else if n > 550 {
+        k * 0.62
+    } else {
+        k * 0.92
+    };
+    let pad_unit = if n > 900 { 1.4 } else { 3.2 };
+    let relax_passes = if n > 900 {
+        12
+    } else if n > 550 {
+        18
+    } else {
+        28
+    };
     if n > 550 {
-        let max_sep = base_sep + 76.0;
+        let max_sep = base_sep + pad_unit * 20.0;
         let inv_sep = 1.0 / max_sep;
         for _ in 0..relax_passes {
             let mut moved = false;
@@ -318,7 +330,7 @@ pub fn layout(nodes: &[GraphNode], edges: &[GraphEdge]) -> Vec<(f32, f32)> {
             }
             for i in 0..n {
                 let (gx, gy) = node_cell[i];
-                let pad_i = (degree[i].min(10) as f32) * 3.8;
+                let pad_i = (degree[i].min(10) as f32) * pad_unit;
                 for nx in (gx - 1)..=(gx + 1) {
                     for ny in (gy - 1)..=(gy + 1) {
                         if let Some(members) = grid.get(&(nx, ny)) {
@@ -327,7 +339,7 @@ pub fn layout(nodes: &[GraphNode], edges: &[GraphEdge]) -> Vec<(f32, f32)> {
                                     continue;
                                 }
                                 let min_sep =
-                                    base_sep + pad_i + (degree[j].min(10) as f32) * 3.8;
+                                    base_sep + pad_i + (degree[j].min(10) as f32) * pad_unit;
                                 let mut dx = pos[i].0 - pos[j].0;
                                 let mut dy = pos[i].1 - pos[j].1;
                                 let mut dist = (dx * dx + dy * dy).sqrt();
@@ -337,7 +349,7 @@ pub fn layout(nodes: &[GraphNode], edges: &[GraphEdge]) -> Vec<(f32, f32)> {
                                         dy = 0.01 + hash_unit(&nodes[j].id) * 0.02;
                                         dist = (dx * dx + dy * dy).sqrt().max(0.001);
                                     }
-                                    let push = (min_sep - dist) * 0.48;
+                                    let push = (min_sep - dist) * 0.45;
                                     let nx_v = dx / dist * push;
                                     let ny_v = dy / dist * push;
                                     pos[i].0 += nx_v;
@@ -359,9 +371,9 @@ pub fn layout(nodes: &[GraphNode], edges: &[GraphEdge]) -> Vec<(f32, f32)> {
         for _ in 0..relax_passes {
             let mut moved = false;
             for i in 0..n {
-                let pad_i = (degree[i].min(10) as f32) * 3.8;
+                let pad_i = (degree[i].min(10) as f32) * pad_unit;
                 for j in (i + 1)..n {
-                    let min_sep = base_sep + pad_i + (degree[j].min(10) as f32) * 3.8;
+                    let min_sep = base_sep + pad_i + (degree[j].min(10) as f32) * pad_unit;
                     let mut dx = pos[i].0 - pos[j].0;
                     let mut dy = pos[i].1 - pos[j].1;
                     let mut dist = (dx * dx + dy * dy).sqrt();
@@ -371,7 +383,7 @@ pub fn layout(nodes: &[GraphNode], edges: &[GraphEdge]) -> Vec<(f32, f32)> {
                             dy = 0.01 + hash_unit(&nodes[j].id) * 0.02;
                             dist = (dx * dx + dy * dy).sqrt().max(0.001);
                         }
-                        let push = (min_sep - dist) * 0.48;
+                        let push = (min_sep - dist) * 0.45;
                         let nx = dx / dist * push;
                         let ny = dy / dist * push;
                         pos[i].0 += nx;
@@ -388,8 +400,8 @@ pub fn layout(nodes: &[GraphNode], edges: &[GraphEdge]) -> Vec<(f32, f32)> {
         }
     }
 
-    // Recenter on the centroid and normalize by the 96th-percentile extent (soft-clamping
-    // extreme outliers into [-1, 1]) so a few distant nodes cannot crush the main graph.
+    // Recenter on the centroid and normalize radially (isotropic Euclidean distance)
+    // so the constellation stays genuinely circular instead of squishing into a box or rim wall.
     let (mut cx, mut cy) = (0.0_f32, 0.0_f32);
     for &(x, y) in &pos {
         cx += x;
@@ -397,32 +409,29 @@ pub fn layout(nodes: &[GraphNode], edges: &[GraphEdge]) -> Vec<(f32, f32)> {
     }
     cx /= n as f32;
     cy /= n as f32;
-    let mut extents: Vec<f32> = Vec::with_capacity(n);
+    let mut radii: Vec<f32> = Vec::with_capacity(n);
     for p in pos.iter_mut() {
         p.0 -= cx;
         p.1 -= cy;
-        extents.push(p.0.abs().max(p.1.abs()));
+        radii.push((p.0 * p.0 + p.1 * p.1).sqrt());
     }
-    extents.sort_by(|a, b| a.total_cmp(b));
-    let p_idx = ((n as f32 * 0.96).floor() as usize).min(n - 1);
-    let ref_extent = extents[p_idx].max(0.001);
-    let scale = 0.94 / ref_extent;
+    radii.sort_by(|a, b| a.total_cmp(b));
+    let p_idx = ((n as f32 * 0.98).floor() as usize).min(n - 1);
+    let ref_r = radii[p_idx].max(0.001);
+    let scale = 0.95 / ref_r;
     for p in pos.iter_mut() {
         let sx = p.0 * scale;
         let sy = p.1 * scale;
-        // Softly compress only values beyond 0.94 so interior spacing stays completely linear.
-        p.0 = if sx.abs() > 0.94 {
-            sx.signum() * (0.94 + 0.06 * ((sx.abs() - 0.94) / 0.5).tanh())
+        let r = (sx * sx + sy * sy).sqrt();
+        if r > 0.95 {
+            let compressed = 0.95 + 0.045 * ((r - 0.95) / 0.6).tanh();
+            let f = compressed / r;
+            p.0 = clamp(sx * f, -1.0, 1.0);
+            p.1 = clamp(sy * f, -1.0, 1.0);
         } else {
-            sx
-        };
-        p.1 = if sy.abs() > 0.94 {
-            sy.signum() * (0.94 + 0.06 * ((sy.abs() - 0.94) / 0.5).tanh())
-        } else {
-            sy
-        };
-        p.0 = clamp(p.0, -1.0, 1.0);
-        p.1 = clamp(p.1, -1.0, 1.0);
+            p.0 = clamp(sx, -1.0, 1.0);
+            p.1 = clamp(sy, -1.0, 1.0);
+        }
     }
     pos
 }
@@ -535,5 +544,20 @@ mod tests {
         assert!(first
             .iter()
             .all(|(x, y)| x.is_finite() && y.is_finite() && x.abs() <= 1.0 && y.abs() <= 1.0));
+        let mean_x = first.iter().map(|(x, _)| *x).sum::<f32>() / count as f32;
+        let mean_y = first.iter().map(|(_, y)| *y).sum::<f32>() / count as f32;
+        let std_x = (first.iter().map(|(x, _)| (x - mean_x).powi(2)).sum::<f32>() / count as f32).sqrt();
+        let std_y = (first.iter().map(|(_, y)| (y - mean_y).powi(2)).sum::<f32>() / count as f32).sqrt();
+        let aspect = std_x / std_y.max(0.001);
+        assert!(
+            (0.72..=1.38).contains(&aspect),
+            "layout lost circular symmetry: aspect={aspect:.2}"
+        );
+        let avg_r = first
+            .iter()
+            .map(|(x, y)| (x * x + y * y).sqrt())
+            .sum::<f32>()
+            / count as f32;
+        assert!(avg_r < 0.78, "nodes piled near outer rim: avg_r={avg_r:.2}");
     }
 }

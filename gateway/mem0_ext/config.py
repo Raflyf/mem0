@@ -31,7 +31,7 @@ def env_csv(name: str, default: str = "") -> List[str]:
     return [item.strip() for item in raw.split(",") if item.strip()]
 
 
-EXTENSION_VERSION = "1.3.1"
+EXTENSION_VERSION = "1.3.2"
 DEFAULT_USER_ID = os.environ.get("MEM0_DEFAULT_USER_ID", "rafly")
 DEFAULT_APP_ID = os.environ.get("MEM0_DEFAULT_APP_ID", "rafly-workspace")
 

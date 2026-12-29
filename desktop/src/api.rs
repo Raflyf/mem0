@@ -4,9 +4,10 @@ use chrono::Local;
 use serde::de::DeserializeOwned;
 use std::time::{Duration, Instant};
 
-const MAX_MEMORY_PAGES: u32 = 25;
-const MEMORY_PAGE_SIZE: u32 = 100;
-const MAX_ENTITY_PAGES: u32 = 10;
+const MAX_MEMORY_PAGES: u32 = 100;
+const MEMORY_PAGE_SIZE: u32 = 1000;
+const MAX_ENTITY_PAGES: u32 = 40;
+const ENTITY_PAGE_SIZE: u32 = 500;
 const REQUEST_LIMIT: u32 = 200;
 
 #[derive(Debug, Clone)]
@@ -271,14 +272,16 @@ fn fetch_vps(cfg: &Config) -> (Option<VpsMachine>, Option<String>) {
 
 fn fetch_entities(client: &Client, errors: &mut Vec<String>) -> Vec<Entity> {
     let mut all = Vec::new();
-    for page in 1..=MAX_ENTITY_PAGES {
-        let path = format!("/v1/entities/?page={page}&page_size=100");
+    let mut page = 1u64;
+    for _ in 0..MAX_ENTITY_PAGES {
+        let path = format!("/v1/entities/?page={page}&page_size={ENTITY_PAGE_SIZE}");
         match client.get_json::<EntityPage>(&path) {
             Ok(p) => {
                 let count = p.results.len();
                 all.extend(p.results);
-                if p.next.is_none() || count == 0 {
-                    break;
+                match p.next {
+                    Some(next) if next > page && count > 0 => page = next,
+                    _ => break,
                 }
             }
             Err(err) => {
@@ -293,7 +296,8 @@ fn fetch_entities(client: &Client, errors: &mut Vec<String>) -> Vec<Entity> {
 fn fetch_memories(client: &Client, errors: &mut Vec<String>) -> (Vec<Memory>, Option<u64>) {
     let mut all = Vec::new();
     let mut total = None;
-    for page in 1..=MAX_MEMORY_PAGES {
+    let mut page = 1u64;
+    for _ in 0..MAX_MEMORY_PAGES {
         let path = format!("/v1/memories/?page={page}&page_size={MEMORY_PAGE_SIZE}");
         match client.get_json::<MemoryPage>(&path) {
             Ok(p) => {
@@ -302,8 +306,13 @@ fn fetch_memories(client: &Client, errors: &mut Vec<String>) -> (Vec<Memory>, Op
                 }
                 let count = p.results.len();
                 all.extend(p.results);
-                if p.next.is_none() || count == 0 {
+                let done_by_total = total.is_some_and(|t| all.len() as u64 >= t);
+                if done_by_total || count == 0 {
                     break;
+                }
+                match p.next {
+                    Some(next) if next > page => page = next,
+                    _ => break,
                 }
             }
             Err(err) => {
@@ -397,7 +406,8 @@ pub fn fetch_snapshot(cfg: &Config) -> Snapshot {
     snap.stats = stats;
 
     if snap.conn == Some(Conn::Online) {
-        let (memories, total) = fetch_memories(&client, &mut errors);
+        let mem_client = Client::new_with_timeout(&base, &cfg.api_key, Duration::from_secs(30));
+        let (memories, total) = fetch_memories(&mem_client, &mut errors);
         let mem_len = memories.len();
         snap.memories = memories;
         if let Some(t) = total {
@@ -405,8 +415,8 @@ pub fn fetch_snapshot(cfg: &Config) -> Snapshot {
         } else if let Some(s) = &snap.stats {
             snap.memories_total = s.total;
         }
-        snap.memories_truncated =
-            mem_len >= (MAX_MEMORY_PAGES * MEMORY_PAGE_SIZE) as usize && snap.memories_total as usize > mem_len;
+        snap.memories_truncated = snap.memories_total as usize > mem_len
+            && mem_len >= MAX_MEMORY_PAGES as usize * 100;
 
         match client.get_json::<RequestPage>(&format!("/v1/requests/?limit={REQUEST_LIMIT}")) {
             Ok(p) => snap.requests = p.results,
@@ -414,7 +424,7 @@ pub fn fetch_snapshot(cfg: &Config) -> Snapshot {
         }
 
         let entities = fetch_entities(&client, &mut errors);
-        snap.entities_truncated = entities.len() >= (MAX_ENTITY_PAGES * 100) as usize;
+        snap.entities_truncated = entities.len() >= (MAX_ENTITY_PAGES * ENTITY_PAGE_SIZE) as usize;
         snap.entities = entities;
     }
 
@@ -497,7 +507,7 @@ pub fn fetch_graph_with(cfg: &Config, params: &GraphParams) -> GraphData {
         params.limit.clamp(10, 5000)
     };
     let timeout = if limit == 0 || limit > 500 {
-        Duration::from_secs(30)
+        Duration::from_secs(45)
     } else {
         Duration::from_secs(15)
     };
